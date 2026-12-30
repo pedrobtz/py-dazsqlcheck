@@ -2,6 +2,7 @@
 
 Target: v0.1.0, the first PyPI release. Implements [design.md](design.md);
 section numbers below are that file's.
+Tracked in [v0.1.0 (#4)](https://github.com/pedrobtz/py-dazsqlcheck/issues/4).
 
 ## CI policy
 
@@ -41,5 +42,16 @@ One pull request each.
 - **Stage 2.** With no Java and no storage, each function shape of §5.3 is
   traced; a misspelled column and an undeclared join fail the test, and their
   corrected versions pass. A test that checks nothing fails.
+- **Trial** ([#5](https://github.com/pedrobtz/py-dazsqlcheck/issues/5)).
+  Four things are recorded, dated, in the design:
+  - K1 counted on at least two real PySpark codebases: the share of joins in
+    functions that trace with at most a one-line binding each. Joins that sit
+    in notebooks are counted apart (Q11).
+  - K3's comparison with `grainlint` and `querygate-spark`.
+  - One `init` against real `abfss://` storage, with the sign-in it used, and
+    one `check()` with the contract it wrote.
+  - The maintainer's answer to Q1: continue, change course or stop.
 
-Later stages get theirs after the trial.
+  Only counts and rewritten examples enter this repository.
+
+Stages 3 to 7 get theirs, and their issues, if the trial says to continue.
