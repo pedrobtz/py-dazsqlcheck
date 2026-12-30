@@ -39,6 +39,7 @@ class Request:
     bindings: dict[str, str]
     arguments: bytes  # pickled apart: loading them may import modules that import pyspark
     readers: dict[str, str]
+    writers: dict[str, str]
 
 
 @dataclass
@@ -93,7 +94,7 @@ def check(
             contract.relationships,
             named,
             arguments,
-            _readers(),
+            *_entry_points(),
         )
     )
     report = Report(
@@ -137,24 +138,26 @@ def _locate(function: Callable[..., Any] | str) -> tuple[str, str, str | None]:
     return module, name, file
 
 
-def _readers() -> dict[str, str]:
-    """The entry points in the nearest pyproject.toml."""
+def _entry_points() -> tuple[dict[str, str], dict[str, str]]:
+    """The readers and writers in the nearest pyproject.toml."""
     here = Path.cwd()
-    for folder in (here, *here.parents):
-        path = folder / "pyproject.toml"
-        if path.is_file():
-            try:
-                config = tomllib.loads(path.read_text(encoding="utf-8"))
-            except tomllib.TOMLDecodeError as error:
-                raise DazsqlcheckError(f"{path}: {error}") from error
-            readers = config.get("tool", {}).get("dazsqlcheck", {}).get("readers", {})
-            for name, table in readers.items():
-                if not isinstance(table, str) or "." not in name:
-                    raise DazsqlcheckError(
-                        f'{path}: write a reader as "module.function" = "table", not {name!r}'
-                    )
-            return dict(readers)
-    return {}
+    path = next((p for f in (here, *here.parents) if (p := f / "pyproject.toml").is_file()), None)
+    if path is None:
+        return {}, {}
+    try:
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as error:
+        raise DazsqlcheckError(f"{path}: {error}") from error
+    ours = config.get("tool", {}).get("dazsqlcheck", {})
+    readers, writers = ours.get("readers", {}), ours.get("writers", {})
+    for name, table in (*readers.items(), *writers.items()):
+        if not isinstance(table, str) or "." not in name:
+            raise DazsqlcheckError(
+                f'{path}: write an entry point as "module.function" = "table", not {name!r}'
+            )
+    if both := readers.keys() & writers.keys():
+        raise DazsqlcheckError(f"{path}: {', '.join(sorted(both))} is both a reader and a writer")
+    return readers, writers
 
 
 def _trace(request: Request) -> Result:

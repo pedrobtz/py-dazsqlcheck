@@ -518,6 +518,11 @@ therefore declares each such function as an **entry point** (D34):
   of its name (2026-12-30). How a library gets from one to the other is not
   this package's concern.
 
+Functions that write are declared under `[tool.dazsqlcheck.writers]` in the
+same way (2026-12-30, from the case of §14). The DataFrame is the only one
+among the call's arguments, the value names the target, and the write is an
+output that can be read back, like `df.write`.
+
 During a check each entry point is replaced by a stand-in that returns
 the empty table from the contract. `spark.table`, `spark.read` and
 Delta paths are built-in entry points. The rules:
@@ -526,7 +531,9 @@ Delta paths are built-in entry points. The rules:
   `from acme.lake import read_table` gets the stand-in too.
 - The whole library module is replaced, not patched, so a private
   library need not be installed in CI. Anything else the job uses from
-  that module must be declared, or the function is "not checked".
+  that module must be declared, or the function is "not checked". Importing
+  it is no use of it (changed on 2026-12-30: one import used to block every
+  function of the module). Any operation on it is, even one the code catches.
 - A call whose table is not in the contract is an error. A call that
   reaches `spark._jvm` undeclared is "not checked", and the report
   names the line and suggests the entry to add.
@@ -1379,9 +1386,9 @@ allowed. It says nothing about K1, because its author knew this package.
 - Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
   one follows another declared relationship, and four are hidden because
   `allow` covers every join of a function.
-- If CI lacks the library that opens tables, a module that also imports its
-  write function cannot be checked: §5.1 has entry points for reading only.
-  Then 5 of 19 runs have no finding.
+- If CI lacks the library that opens tables, a module that also imported its
+  write function could not be checked: 5 of 19 runs had no finding. With
+  writers declared (§5.1) it is 9, against 10 with the library.
 
 Other risks: SQLFrame's release pace (§11); `init` proposing keys that
 hold today by accident; users reading "proven" as a statement about

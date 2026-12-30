@@ -101,6 +101,15 @@ name the library's functions that open tables in `pyproject.toml`:
 The value may also be a table's location, or `"module:function"`: a function of yours that
 gets the call's arguments and returns a name or a location.
 
+Functions that write a table are named the same way. The DataFrame may be any argument:
+
+```toml
+[tool.dazsqlcheck.writers]
+"acme.lake.write_table" = "{1}"        # write_table(df, "orders")
+```
+
+What else a module imports from that library matters only to the functions that use it.
+
 [`examples/retail`](https://github.com/pedrobtz/py-dazsqlcheck/tree/main/examples/retail) is a whole project checked this way.
 
 What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are

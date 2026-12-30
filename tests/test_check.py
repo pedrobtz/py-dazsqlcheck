@@ -837,12 +837,129 @@ def test_an_entry_point_that_returns_a_location(location, job, tmp_path, how):
     assert f"stored at {folder}b-2" in report.findings[0].message
 
 
-def test_using_more_of_a_replaced_library_than_declared(job, tmp_path):
+WRITERS = (
+    READERS
+    + """\
+[tool.dazsqlcheck.writers]
+"acme.lake.write_table" = "{1}"
+"acme.lake.Client.save" = "gold.{name}"
+"acme.lake.publish" = "resolvers:target"
+"""
+)
+
+
+@pytest.mark.parametrize("column, found", [("amount", []), ("amuont", ["unknown-column"])])
+@pytest.mark.parametrize(
+    "written, back",
+    [
+        ('write_table(df, "staging")', 'read_table("staging")'),
+        ('write_table(df, "staging", mode="append")', 'read_table("staging")'),
+        ('write_table("overwrite", "staging", data=df)', 'read_table("staging")'),
+        ('Client("prod").save(df, name="staging")', 'spark.table("gold.staging")'),
+        ("publish(df, year=2026)", 'spark.read.load("/lake/2026")'),
+    ],
+)
+def test_a_write_through_a_library_can_be_read_back(job, tmp_path, written, back, column, found):
+    (tmp_path / "pyproject.toml").write_text(WRITERS, encoding="utf-8")
+    (tmp_path / "resolvers.py").write_text("def target(df, year):\n    return f'/lake/{year}'\n")
+    report = job(
+        f"""
+        from acme.lake import Client, publish, read_table, write_table
+
+        def f(spark: SparkSession):
+            df = read_table("orders").select("amount")
+            {written}
+            {back}.select("{column}")
+        """
+    )
+    assert rules(report) == found, str(report)
+
+
+def test_a_write_through_a_library_is_an_output(job, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(WRITERS, encoding="utf-8")
+    source = """
+        from acme.lake import read_table, write_table
+
+        def f():
+            df = read_table("orders")
+            WRITE
+        """
+    assert rules(job(source.replace("WRITE", "write_table(df, 'copy')"))) == []
+    report = job(source.replace("WRITE", "pass"))
+    assert "nothing to check" in report.findings[0].message
+
+
+@pytest.mark.parametrize(
+    "call, message",
+    [
+        ("write_table('a', 'b')", "no DataFrame"),
+        ("write_table(orders)", "no argument"),
+        ("write_table('a', orders)", "is a DataFrame"),
+    ],
+)
+def test_a_writer_that_is_called_otherwise_than_declared(job, tmp_path, call, message):
+    (tmp_path / "pyproject.toml").write_text(WRITERS, encoding="utf-8")
+    report = job(f"from acme.lake import write_table\ndef f(orders: DataFrame):\n    {call}\n")
+    assert rules(report) == ["not-checked"], str(report)
+    assert message in report.findings[0].message
+
+
+def test_a_function_that_is_both_reader_and_writer_is_refused(job, tmp_path):
+    text = WRITERS + '"acme.lake.read_table" = "{0}"\n'
+    (tmp_path / "pyproject.toml").write_text(text, encoding="utf-8")
+    with pytest.raises(dsc.DazsqlcheckError, match="read_table"):
+        job("def f(orders: DataFrame):\n    return orders\n")
+
+
+def test_what_a_function_does_not_use_need_not_be_declared(job, tmp_path):
     (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
-    report = job("from acme.lake import write_table\ndef f():\n    pass\n")
+    report = job(
+        """
+        from typing import Optional
+        from acme import settings
+        from acme.lake import Config, location, read_table
+
+        def other(config: Config | None, more: Optional[Config] = None):
+            return location("orders")
+
+        def f(orders: DataFrame, config: Config = None):
+            return orders.select("amount")
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "thing(1)", "thing.name", "thing['a']", "f'{thing}/x'", "str(thing)", "thing + 'a'",
+        "'a' + thing", "'%s' % thing", "thing == 'a'", "thing != 'a'", "thing < 1", "not thing",
+        "list(thing)", "len(thing)", "'a' in thing", "{thing: 1}", "F.lit(thing)",
+        "orders.limit(thing)", "orders.select(thing)", "orders.filter(F.col('amount') > thing)",
+        "isinstance(1, thing)", "open(thing)", "int(thing)", "range(thing)", "-thing",
+        "spark.table(thing)", "type('A', (), {}) if thing else 1",
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("caught", [False, True])
+def test_using_more_of_a_replaced_library_than_declared(job, tmp_path, use, caught):
+    (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
+    body = f"try:\n        {use}\n    except Exception:\n        pass" if caught else use
+    report = job(
+        "from acme.lake import thing\n"
+        f"def f(spark: SparkSession, orders: DataFrame):\n    {body}\n    return orders\n"
+    )
+    assert "not-checked" in rules(report), str(report)
+    message = report.findings[0].message
+    assert "acme.lake.thing" in message
+    assert "readers" in message
+    assert "writers" in message
+
+
+def test_an_undeclared_class_as_a_base(job, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
+    report = job("from acme.lake import Job\nclass A(Job):\n    pass\ndef f():\n    pass\n")
     assert rules(report) == ["not-checked"]
-    assert "acme.lake.write_table" in report.findings[0].message
-    assert "readers" in report.findings[0].message
+    assert "acme.lake.Job" in report.findings[0].message
 
 
 # What a star and a pivot give. The expected columns are those of Spark 4.3.

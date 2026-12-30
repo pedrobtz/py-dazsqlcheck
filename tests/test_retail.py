@@ -43,6 +43,20 @@ def test_the_contract_is_what_the_script_writes(copy):
     assert contract.read_text(encoding="utf-8") == before
 
 
+def test_the_example_without_the_company_library(copy):
+    shutil.rmtree(copy / "acme")
+    with (copy / "pyproject.toml").open("a", encoding="utf-8") as file:
+        file.write(
+            '[tool.dazsqlcheck.readers]\n"acme.lake.read_table" = "{0}"\n'
+            '[tool.dazsqlcheck.writers]\n"acme.lake.write_table" = "{1}"\n'
+        )
+    done = run(copy, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", "not merge")
+    failed = [line for line in done.stdout.splitlines() if line.startswith("FAILED")]
+    assert len(failed) == 1, done.stdout
+    assert "customers:refresh_customer_summary" in failed[0]
+    assert "acme.lake.location is used" in done.stdout  # it is no reader and no writer
+
+
 TYPO = "unknown-column"
 JOIN = "undeclared-join"
 
