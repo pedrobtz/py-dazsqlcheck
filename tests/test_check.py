@@ -525,6 +525,80 @@ def test_undeclared_join(job, case):
     assert not report.ok
 
 
+PAIRS = "a = orders.groupBy('customer_id').agg(F.sum('amount').alias('total'))\n    "
+
+# Both sides have one row per value of the same column, so no row is repeated.
+GROUPED = {
+    "by name": "b = orders.groupBy('customer_id').count()\n    return a.join(b, 'customer_id', 'left')",
+    "after more steps": "b = orders.filter('amount > 1').groupBy('customer_id').count()"
+    ".withColumn('x', F.lit(1)).filter('count > 1').withColumnRenamed('customer_id', 'c')\n"
+    "    return a.join(b, (F.col('c') == a.customer_id) & (b.x < a.total))",
+    "two columns": "c = items.groupBy('order_id', 'line_no').agg(F.sum('qty').alias('q'))\n"
+    "    d = items.groupBy('line_no', 'order_id').count()\n"
+    "    return c.join(d, ['order_id', 'line_no'])",
+    "sql": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY 1) x"
+    " JOIN (SELECT customer_id AS k FROM orders GROUP BY customer_id HAVING COUNT(*) > 1) y"
+    " ON x.customer_id = y.k')",
+}
+
+
+@pytest.mark.parametrize("case", GROUPED)
+def test_two_groups_by_one_column_may_be_joined(job, case):
+    report = job(
+        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{GROUPED[case]}\n", items="order_items"
+    )
+    assert report.findings == (), str(report)
+    assert "one row per" in report.proven[0]
+
+
+NOT_GROUPED = {
+    "one side is not": "return a.join(orders, 'customer_id')",
+    "neither side is": "return orders.alias('x').join(orders.alias('y'), 'customer_id')",
+    "grouped by more": "b = orders.groupBy('customer_id', 'order_date').count()\n"
+    "    return a.join(b, 'customer_id')",
+    "half of the columns": "c = items.groupBy('order_id', 'line_no').count()\n"
+    "    return c.join(c.withColumnRenamed('count', 'n'), 'order_id')",
+    "another column": "b = orders.groupBy('order_id').count()\n"
+    "    return a.join(b, a.customer_id == b.order_id)",
+    "the same name in another table": "b = parcels.groupBy('order_id').count()\n"
+    "    return b.join(orders.groupBy('order_id').agg(F.max('amount')), 'order_id')",
+    "a column it is not grouped by": "b = orders.groupBy('order_id').agg(F.max('customer_id').alias('customer_id'))\n"
+    "    return a.join(b, 'customer_id')",
+    "a group column left out": "b = orders.groupBy('customer_id', 'order_date').count().select('customer_id')\n"
+    "    return a.join(b, 'customer_id')",
+    "exploded": "b = orders.groupBy('customer_id').agg(F.collect_list('amount').alias('l'))"
+    ".select('customer_id', F.explode('l').alias('v'))\n    return a.join(b, 'customer_id')",
+    "exploded with stack": "b = orders.groupBy('customer_id').count()"
+    ".selectExpr('customer_id', 'stack(2, 1, 2) as v')\n    return a.join(b, 'customer_id')",
+    "joined to more rows": "b = orders.groupBy('customer_id').count().alias('g').join(orders.alias('o'),"
+    " F.col('g.count') == F.col('o.order_id')).select('g.customer_id')\n"
+    "    return a.join(b, 'customer_id')",
+    "united": "b = a.union(a)\n    return a.join(b.select(F.col('customer_id').alias('c')), F.col('c') == a.customer_id)",
+    "rollup": "b = orders.rollup('customer_id').count()\n    return a.join(b, 'customer_id')",
+    "cube": "b = orders.cube('customer_id').count()\n    return a.join(b, 'customer_id')",
+    "sql rollup": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders"
+    " GROUP BY ROLLUP (customer_id)) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " ON x.customer_id = y.customer_id')",
+    "sql with rollup": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders"
+    " GROUP BY customer_id WITH ROLLUP) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " ON x.customer_id = y.customer_id')",
+    "sql lateral view": "return spark.sql('SELECT x.n FROM (SELECT customer_id, v AS n FROM (SELECT"
+    " customer_id, collect_list(amount) AS l FROM orders GROUP BY customer_id) LATERAL VIEW explode(l) t"
+    " AS v) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " ON x.customer_id = y.customer_id')",
+}
+
+
+@pytest.mark.parametrize("case", NOT_GROUPED)
+def test_other_joins_of_a_table_with_itself_are_undeclared(job, case):
+    report = job(
+        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{NOT_GROUPED[case]}\n",
+        items="order_items",
+    )
+    assert "undeclared-join" in rules(report), str(report)
+    assert set(rules(report)) == {"undeclared-join"}, str(report)
+
+
 def test_a_composite_key_split_over_two_instances_is_not_declared(job):
     report = job(
         """
@@ -1092,6 +1166,52 @@ def test_an_undeclared_join_is_allowed_with_a_reason(job):
     assert "parcels has no key yet" in str(report)
 
 
+TWO_JOINS = """
+    def f(orders: DataFrame, parcels: DataFrame, items):
+        a = parcels.withColumn("day", F.to_date("weight"))
+        a.join(orders, (a.order_id == orders.order_id) & (F.col("day") == orders.order_date))
+        return parcels.join(items, "order_id")
+    """
+FIRST = "parcels.order_id = orders.order_id and day (computed) = orders.order_date"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        FIRST,
+        "orders.order_date = day (computed)  AND  Orders.order_id = parcels.order_id",
+    ],
+)
+def test_one_join_is_allowed_by_its_columns(job, name):
+    report = job(TWO_JOINS, allow={"undeclared-join": {name: "by day"}}, items="order_items")
+    assert [f.severity for f in report.findings] == ["allowed", "error"], str(report)
+    assert report.findings[0].reason == "by day"
+    assert FIRST in report.findings[0].message
+
+
+def test_part_of_a_join_does_not_allow_it(job):
+    allow = {"undeclared-join": {"parcels.order_id = orders.order_id": "by day"}}
+    report = job(TWO_JOINS, allow=allow, items="order_items")
+    assert rules(report) == ["undeclared-join", "undeclared-join", "unused-allow"], str(report)
+    assert "parcels.order_id = orders.order_id" in report.findings[2].message
+
+
+@pytest.mark.parametrize(
+    "join, name",
+    [
+        ("orders.crossJoin(parcels)", "no condition"),
+        ("orders.join(parcels, orders.amount > parcels.weight)", "no equality"),
+        ("orders.join(parcels, orders.order_id.cast('string') == parcels.order_id)",
+         "CAST(order_id AS STRING) (computed) = parcels.order_id"),
+    ],
+)  # fmt: skip
+def test_other_joins_are_allowed_by_what_the_report_says(job, join, name):
+    source = f"def f(orders: DataFrame, parcels: DataFrame):\n    return {join}\n"
+    assert name in job(source).findings[0].message
+    report = job(source, allow={"undeclared-join": {name: "meant"}})
+    assert [f.severity for f in report.findings] == ["allowed"], str(report)
+
+
 def test_an_allowance_that_matches_nothing_is_reported(job, recwarn):
     report = job("def f(orders: DataFrame):\n    return orders\n", allow={"undeclared-join": "old"})
     assert rules(report) == ["unused-allow"]
@@ -1099,7 +1219,15 @@ def test_an_allowance_that_matches_nothing_is_reported(job, recwarn):
 
 
 @pytest.mark.parametrize(
-    "allow", [{"unknown-column": "x"}, {"nope": "x"}, {"undeclared-join": " "}]
+    "allow",
+    [
+        {"unknown-column": "x"},
+        {"nope": "x"},
+        {"undeclared-join": " "},
+        {"undeclared-join": {}},
+        {"undeclared-join": {"a.b = c.d": ""}},
+        {"action": {"count()": "x"}},
+    ],
 )
 def test_what_cannot_be_allowed(contract, allow):
     with pytest.raises(ValueError, match="allow"):

@@ -86,8 +86,13 @@ jobs:build_revenue
           declared between them: order_items.order_id -> orders.order_id
 ```
 
-A join you mean to keep is allowed with a reason:
-`allow={"undeclared-join": "parcels has no key yet"}`.
+A join you mean to keep is allowed with a reason, under the name the report gives it. The
+other joins of the function are still checked:
+
+```python
+meant = {"parcels.order_id = orders.order_id": "parcels has no key yet"}
+dsc.check(parcel_report, contract, allow={"undeclared-join": meant}).assert_ok()
+```
 
 If `jobs` imports a library that CI does not have, pass `"jobs:build_revenue"` as text, and
 name the library's functions that open tables in `pyproject.toml`:

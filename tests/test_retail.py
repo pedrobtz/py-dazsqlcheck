@@ -81,6 +81,12 @@ FAULTS = [
     ("web:funnel", 'F.col("purchase") / F.col("view")', 'F.col("purchases") / F.col("view")', TYPO),
     ("web:activity_feed", '"created_at", "customer_id")', '"signed_up", "customer_id")', TYPO),
     ("web:activity_feed", 'F.lit(kind).alias("kind")', "F.lit(kind).alias(kind)", TYPO),
+    ("customers:segment_at_order", 'F.col("o.customer_id") ==', 'F.col("o.order_id") ==', JOIN),
+    ("stock:reorder_report", "stock.store_id == self", "stock.product_id == self", JOIN),
+    ("stock:reorder_report", '["product_id", "store_id"], "left")',
+     '["product_id"], "left").drop("store_id").withColumn("store_id", F.lit(1))', JOIN),
+    ("finance:vat_report", "c.customer_id = s.customer_id", "c.customer_id = s.order_id", JOIN),
+    ("finance:vat_report", " AND f.rate_date = s.day", "", JOIN),
     ("stock:product_attributes", '"attributes"', '"attribute"', TYPO),
     ("finance:vat_report", "n.vat_rate / (1", "n.rate / (1", TYPO),
     ("finance:refund_rate", " AND r.line_no = l.line_no", "", JOIN),
@@ -89,11 +95,6 @@ FAULTS = [
 
 # Mistakes that pass today, and what would find them. A change that finds one fails here.
 MISSED = [
-    # `allow` covers every join of the function, so it hides these.
-    ("customers:segment_at_order", 'F.col("o.customer_id") ==', 'F.col("o.order_id") =='),
-    ("stock:reorder_report", "stock.store_id == self", "stock.product_id == self"),
-    ("finance:vat_report", "c.customer_id = s.customer_id", "c.customer_id = s.order_id"),
-    ("finance:vat_report", " AND f.rate_date = s.day", ""),
     # The columns compared do follow a relationship, only not the one that was meant.
     ("revenue:category_sales", 'F.col("parent_category_id") ==', 'F.col("category_id") =='),
     # Rows counted twice: stage 4.
