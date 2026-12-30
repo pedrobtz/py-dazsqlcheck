@@ -46,6 +46,19 @@ contract.relate("orders.customer_id", "customers.customer_id")
 contract.save()
 ```
 
+If the folders are ids, give each table its name: `orders=abfss://.../43434-1214545`. When
+your code already maps names to ids, use that map:
+
+```python
+from acme.datasets import IDS  # {"orders": "43434-1214545", ...}
+
+LAKE = "abfss://sales@myaccount.dfs.core.windows.net/1212-21212-1212"
+dsc.init_contract({name: f"{LAKE}/{id}" for name, id in IDS.items()}, "contracts/sales.odcs.yaml")
+```
+
+The contract keeps each path with its table, so a job that loads the path is checked
+against `orders`, and the report says `orders`.
+
 A relationship to a column that does not exist, has another type or is no key raises an
 error. Run `init` again when a table changes: it updates the columns and keeps the rest.
 The file holds storage account names and table structures, so mind where you publish it.
@@ -89,6 +102,7 @@ name the library's functions that open tables in `pyproject.toml`:
 [tool.dazsqlcheck.readers]
 "acme.lake.read_table" = "{0}"         # its first argument is the table's name
 "acme.lake.latest_orders" = "orders"
+"acme.lake.read_id" = "abfss://sales@myaccount.dfs.core.windows.net/1212-21212-1212/{0}"
 ```
 
 What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are

@@ -11,6 +11,7 @@ from typing import Any
 
 from dazsqlcheck.layer import Recorder, open_table
 
+_FUNCTION = re.compile(r"[\w.]+:[\w.]+")  # and not a URL
 _MISSING = re.compile(r"cannot import name '(\w+)' from '([\w.]+)'")
 
 Opener = Callable[[str, tuple[Any, ...], dict[str, Any]], Any]
@@ -67,7 +68,7 @@ def _split(path: str) -> tuple[str, list[str]]:
 
 
 def _needs_names(template: str) -> bool:
-    if ":" in template:
+    if _FUNCTION.fullmatch(template):
         return False
     return any(name and not name.isdigit() for _, name, _, _ in Formatter().parse(template))
 
@@ -135,7 +136,7 @@ class _Reader:
         return open_table(self._recorder, self._session, inside)
 
     def _table(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
-        if ":" in self._template:
+        if _FUNCTION.fullmatch(self._template):
             module, _, function = self._template.partition(":")
             return str(getattr(importlib.import_module(module), function)(*args, **kwargs))
         named = dict(kwargs)

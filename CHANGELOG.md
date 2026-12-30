@@ -7,11 +7,12 @@
   declared relationship. `Report.assert_ok()` fails the test.
 - A pytest plugin fails a test that makes a report and never looks at it.
 - `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries
-  that return a stored table.
+  that return a stored table, by its name or by its path.
 - Contracts know a table by its physical name, its `aliases` and its Databricks name too.
   Two tables with one name are refused.
 - `dazsqlcheck init` and `init_contract()` copy the schemas of Delta tables into an ODCS
-  contract, or bring one up to date. They read the Delta logs and no rows.
+  contract, or bring one up to date. They read the Delta logs and no rows. A folder named by
+  an id needs `NAME=PATH`.
 - `load_contract()` and `Contract` read a contract, add keys and relationships, and save it.
   The rest of the file stays as it was, comments included.
 - Package structure and the `dazsqlcheck --version` command.

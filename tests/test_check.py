@@ -778,6 +778,59 @@ def test_entry_points_take_argument_names_from_the_library(job, tmp_path):
     assert report.findings == (), str(report)
 
 
+# A lake whose folders are ids: the job, or its library, maps names to them.
+
+IDS = "abfss://sales@examplelake.dfs.core.windows.net/1212-21212-1212"
+ID_CONTRACT = CONTRACT.replace(
+    "- {property: aliases, value: [gold.orders_v2]}",
+    f"- {{property: location, value: {IDS}/43434-1214545}}",
+)
+
+
+@pytest.fixture
+def lake_of_ids(job, monkeypatch):
+    assert ID_CONTRACT != CONTRACT
+    monkeypatch.setattr(f"{__name__}.CONTRACT", ID_CONTRACT)
+    return job
+
+
+@pytest.mark.parametrize("column, found", [("amount", []), ("amuont", ["unknown-column"])])
+@pytest.mark.parametrize(
+    "read",
+    ["spark.read.format('delta').load(path)", "spark.sql(f'select * from delta.`{path}`')"],
+)
+def test_a_path_made_of_ids(lake_of_ids, read, column, found):
+    report = lake_of_ids(
+        f"""
+        DATASETS = {{"orders": "43434-1214545"}}
+
+        def f(spark: SparkSession):
+            path = "{IDS}/" + DATASETS["orders"] + "/"
+            return {read}.select("{column}")
+        """
+    )
+    assert rules(report) == found, str(report)
+
+
+@pytest.mark.parametrize("argument", ["{0}", "{dataset}"])
+def test_an_entry_point_that_takes_an_id(lake_of_ids, tmp_path, argument):
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.dazsqlcheck.readers]\n"lakelib.read_id" = "{IDS}/{argument}"\n'
+    )
+    (tmp_path / "lakelib.py").write_text("def read_id(dataset):\n    raise RuntimeError\n")
+    source = """
+        from lakelib import read_id
+
+        def f():
+            return read_id("ID").select("amount")
+        """
+    report = lake_of_ids(source.replace("ID", "43434-1214545"))
+    assert report.findings == (), str(report)
+    report = lake_of_ids(source.replace("ID", "43434-0000000"))
+    assert rules(report) == ["unknown-table"], str(report)
+    assert "43434-0000000" in report.findings[0].message
+
+
 def test_using_more_of_a_replaced_library_than_declared(job, tmp_path):
     (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
     report = job("from acme.lake import write_table\ndef f():\n    pass\n")

@@ -514,6 +514,9 @@ therefore declares each such function as an **entry point** (D34):
   name and lists the internal one under `aliases`, a custom property:
   ODCS's `table.column` references and binding by parameter name both
   need a name without dots.
+- A library that takes an id instead of a name gets the path as its value,
+  `"abfss://.../{0}"`, which is looked up among the tables' locations
+  (2026-12-30).
 
 During a check each entry point is replaced by a stand-in that returns
 the empty table from the contract. `spark.table`, `spark.read` and
@@ -1027,7 +1030,10 @@ dazsqlcheck explain src/jobs.py::build_revenue   # grain after each step
 
 `init` takes one or more full `abfss://` table paths. A table is named
 after the last folder of its path unless `NAME=` says otherwise. Each
-full path is stored on its table (§4.2). Naming a file that exists adds
+full path is stored on its table (§4.2). A folder named by an id cannot name
+a table, so `NAME=` is required there; from Python, `init_contract()` takes a
+map of names to paths. The map from names to ids stays the user's: the
+contract holds its result, the paths (2026-12-30). Naming a file that exists adds
 or refreshes those tables and leaves the rest alone.
 
 ```toml
