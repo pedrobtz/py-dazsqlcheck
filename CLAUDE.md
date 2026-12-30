@@ -42,6 +42,7 @@ belongs in `py-actions`, not here.
   worker may import it, or `readers.py`, the entry points.
 - `plan.py`: reads the queries: unknown columns, and what each join compares.
 - `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
+- `examples/retail`: a realistic project. `tests/test_retail.py` plants mistakes in it.
 
 ## Rules
 

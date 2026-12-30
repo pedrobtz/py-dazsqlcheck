@@ -1,0 +1,113 @@
+"""The retail example: its own tests pass, and mistakes planted in its jobs are found."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+EXAMPLE = Path(__file__).parents[1] / "examples" / "retail"
+
+
+def run(folder, *arguments):
+    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run(
+        [sys.executable, *arguments],
+        cwd=folder,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def copy(tmp_path):
+    skip = shutil.ignore_patterns("__pycache__", ".pytest_cache")
+    return Path(shutil.copytree(EXAMPLE, tmp_path / "retail", ignore=skip))
+
+
+def test_the_example_passes(copy):
+    done = run(copy, "-m", "pytest", "-q", "-p", "no:cacheprovider")
+    assert done.returncode == 0, done.stdout
+
+
+def test_the_contract_is_what_the_script_writes(copy):
+    contract = copy / "contracts" / "retail.odcs.yaml"
+    before = contract.read_text(encoding="utf-8")
+    contract.unlink()
+    done = run(copy, "make_contract.py")
+    assert done.returncode == 0, done.stderr
+    assert contract.read_text(encoding="utf-8") == before
+
+
+TYPO = "unknown-column"
+JOIN = "undeclared-join"
+
+# job, the text, the mistake, and the rule that finds it
+FAULTS = [
+    ("revenue:order_totals", 'on="order_id", how="inner"',
+     'on=orders["customer_id"] == totals["order_id"], how="inner"', JOIN),
+    ("revenue:order_totals", 'F.to_date("ordered_at")', 'F.to_date("order_at")', TYPO),
+    ("revenue:category_sales", '== products["product_id"])', '== products["category_id"])', JOIN),
+    ("revenue:category_sales", 'F.avg("unit_price")', 'F.avg("price")', TYPO),
+    ("revenue:revenue_vs_payments", '.join(lines, "order_id")',
+     '.crossJoin(lines.drop("order_id"))', JOIN),
+    ("revenue:revenue_vs_payments", 'F.max("paid_at")', 'F.max("settled_at")', TYPO),
+    ("customers:segment_at_order", '"h.segment"', '"h.segmnt"', TYPO),
+    ("customers:refresh_customer_summary", 'customers.join(activity, "customer_id", "left")',
+     'customers.join(activity, customers.customer_id == activity.orders, "left")', JOIN),
+    ("customers:customers_without_orders", 'filter("marketing_opt_in")', 'filter("opt_in")', TYPO),
+    ("customers:customers_without_orders", 'join(orders, "customer_id", "left_anti")',
+     'join(orders, customers.customer_id == orders.order_id, "left_anti")', JOIN),
+    ("web:sessions", 'F.lag("event_at")', 'F.lag("event_time")', TYPO),
+    ("web:campaign_performance", 'F.sum("value")', 'F.sum("amount")', TYPO),
+    ("web:funnel", 'F.col("purchase") / F.col("view")', 'F.col("purchases") / F.col("view")', TYPO),
+    ("web:activity_feed", '"created_at", "customer_id")', '"signed_up", "customer_id")', TYPO),
+    ("web:activity_feed", 'F.lit(kind).alias("kind")', "F.lit(kind).alias(kind)", TYPO),
+    ("stock:product_attributes", '"attributes"', '"attribute"', TYPO),
+    ("finance:vat_report", "n.vat_rate / (1", "n.rate / (1", TYPO),
+    ("finance:refund_rate", " AND r.line_no = l.line_no", "", JOIN),
+    ("finance:refund_rate", "p.product_id = x.product_id", "p.product_id = x.sold", JOIN),
+]  # fmt: skip
+
+# Mistakes that pass today, and what would find them. A change that finds one fails here.
+MISSED = [
+    # `allow` covers every join of the function, so it hides these.
+    ("customers:segment_at_order", 'F.col("o.customer_id") ==', 'F.col("o.order_id") =='),
+    ("stock:reorder_report", "stock.store_id == self", "stock.product_id == self"),
+    ("finance:vat_report", "c.customer_id = s.customer_id", "c.customer_id = s.order_id"),
+    ("finance:vat_report", " AND f.rate_date = s.day", ""),
+    # The columns compared do follow a relationship, only not the one that was meant.
+    ("revenue:category_sales", 'F.col("parent_category_id") ==', 'F.col("category_id") =='),
+    # Rows counted twice: stage 4.
+    ("finance:refund_rate", "SUM(quantity) AS returned\n            FROM refunds "
+     "GROUP BY order_id, line_no", "quantity AS returned\n            FROM refunds"),
+    ("revenue:revenue_vs_payments", '.groupBy("order_id").agg(F.sum(net_amount()).alias("due"))',
+     '.select("order_id", net_amount().alias("due"))'),
+]  # fmt: skip
+
+
+def check_with(copy, job, text, mistake):
+    module = copy / "retail" / f"{job.split(':')[0]}.py"
+    source = module.read_text(encoding="utf-8")
+    assert source.count(text) == 1, text
+    module.write_text(source.replace(text, mistake), encoding="utf-8")
+    return run(
+        copy, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"tests/test_jobs.py::test_job[{job}]"
+    )
+
+
+@pytest.mark.parametrize("job, text, mistake, rule", FAULTS)
+def test_a_mistake_is_found(copy, job, text, mistake, rule):
+    done = check_with(copy, job, text, mistake)
+    assert done.returncode == 1, done.stdout
+    assert f"error   {rule}" in done.stdout
+
+
+@pytest.mark.parametrize("job, text, mistake", MISSED)
+def test_a_mistake_that_is_not_found_yet(copy, job, text, mistake):
+    done = check_with(copy, job, text, mistake)
+    assert done.returncode == 0, done.stdout

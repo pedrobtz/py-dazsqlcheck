@@ -1,0 +1,375 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: retail
+version: 0.1.0
+status: draft
+schema:
+  - name: customers
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/crm/a01
+    properties:
+      - name: customer_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: email
+        physicalType: string
+      - name: first_name
+        physicalType: string
+      - name: last_name
+        physicalType: string
+      - name: country_code
+        physicalType: string
+        relationships:
+          - type: foreignKey
+            to: countries.country_code
+      - name: marketing_opt_in
+        physicalType: boolean
+      - name: created_at
+        physicalType: timestamp
+  - name: customer_history
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/crm/a02
+    properties:
+      - name: customer_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+        relationships:
+          - type: foreignKey
+            to: customers.customer_id
+      - name: segment
+        physicalType: string
+      - name: valid_from
+        physicalType: timestamp
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 2
+      - name: valid_to
+        physicalType: timestamp
+      - name: is_current
+        physicalType: boolean
+  - name: countries
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/ref/b01
+    properties:
+      - name: country_code
+        physicalType: string
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: country_name
+        physicalType: string
+      - name: vat_rate
+        physicalType: decimal(5,4)
+      - name: currency
+        physicalType: string
+  - name: fx_rates
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/ref/b02
+    properties:
+      - name: currency
+        physicalType: string
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: rate_date
+        physicalType: date
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 2
+      - name: rate_to_eur
+        physicalType: decimal(18,8)
+  - name: stores
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/ref/b03
+    properties:
+      - name: store_id
+        physicalType: int
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: store_name
+        physicalType: string
+      - name: country_code
+        physicalType: string
+        relationships:
+          - type: foreignKey
+            to: countries.country_code
+      - name: opened_on
+        physicalType: date
+  - name: products
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/catalog/c01
+    properties:
+      - name: product_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: sku
+        physicalType: string
+      - name: product_name
+        physicalType: string
+      - name: category_id
+        physicalType: int
+        relationships:
+          - type: foreignKey
+            to: categories.category_id
+      - name: list_price
+        physicalType: decimal(10,2)
+      - name: attributes
+        physicalType: map<string,string>
+  - name: categories
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/catalog/c02
+    properties:
+      - name: category_id
+        physicalType: int
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: category_name
+        physicalType: string
+      - name: parent_category_id
+        physicalType: int
+        relationships:
+          - type: foreignKey
+            to: categories.category_id
+  - name: orders
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/sales/d01
+    properties:
+      - name: order_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: customer_id
+        physicalType: bigint
+        relationships:
+          - type: foreignKey
+            to: customers.customer_id
+      - name: store_id
+        physicalType: int
+        relationships:
+          - type: foreignKey
+            to: stores.store_id
+      - name: channel
+        physicalType: string
+      - name: status
+        physicalType: string
+      - name: currency
+        physicalType: string
+      - name: ordered_at
+        physicalType: timestamp
+      - name: shipping
+        physicalType: struct<city:string,postcode:string,tags:array<string>>
+  - name: order_lines
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/sales/d02
+    properties:
+      - name: order_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+        relationships:
+          - type: foreignKey
+            to: orders.order_id
+      - name: line_no
+        physicalType: int
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 2
+      - name: product_id
+        physicalType: bigint
+        relationships:
+          - type: foreignKey
+            to: products.product_id
+      - name: quantity
+        physicalType: int
+      - name: unit_price
+        physicalType: decimal(10,2)
+      - name: discount
+        physicalType: decimal(10,2)
+  - name: payments
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/sales/d03
+    properties:
+      - name: payment_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: order_id
+        physicalType: bigint
+        relationships:
+          - type: foreignKey
+            to: orders.order_id
+      - name: method
+        physicalType: string
+      - name: amount
+        physicalType: decimal(12,2)
+      - name: paid_at
+        physicalType: timestamp
+      - name: status
+        physicalType: string
+  - name: refunds
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/sales/d04
+    properties:
+      - name: refund_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: order_id
+        physicalType: bigint
+      - name: line_no
+        physicalType: int
+      - name: quantity
+        physicalType: int
+      - name: amount
+        physicalType: decimal(12,2)
+      - name: refunded_at
+        physicalType: timestamp
+    relationships:
+      - type: foreignKey
+        from:
+          - refunds.order_id
+          - refunds.line_no
+        to:
+          - order_lines.order_id
+          - order_lines.line_no
+  - name: stock_movements
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/stock/e01
+    properties:
+      - name: movement_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: product_id
+        physicalType: bigint
+        relationships:
+          - type: foreignKey
+            to: products.product_id
+      - name: store_id
+        physicalType: int
+        relationships:
+          - type: foreignKey
+            to: stores.store_id
+      - name: moved_at
+        physicalType: timestamp
+      - name: quantity
+        physicalType: int
+      - name: reason
+        physicalType: string
+  - name: web_events
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/web/f01
+    properties:
+      - name: event_id
+        physicalType: string
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: visitor_id
+        physicalType: string
+      - name: customer_id
+        physicalType: bigint
+        relationships:
+          - type: foreignKey
+            to: customers.customer_id
+      - name: event_type
+        physicalType: string
+      - name: page_url
+        physicalType: string
+      - name: event_at
+        physicalType: timestamp
+      - name: payload
+        physicalType: string
+  - name: campaigns
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/web/f02
+    properties:
+      - name: campaign_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: campaign_name
+        physicalType: string
+      - name: channel
+        physicalType: string
+      - name: starts_on
+        physicalType: date
+      - name: ends_on
+        physicalType: date
+      - name: budget
+        physicalType: decimal(12,2)
+  - name: daily_revenue
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/gold/g01
+    properties:
+      - name: order_date
+        physicalType: date
+      - name: country_code
+        physicalType: string
+      - name: revenue_eur
+        physicalType: decimal(18,2)
+      - name: orders
+        physicalType: bigint
+  - name: customer_summary
+    physicalType: table
+    customProperties:
+      - property: location
+        value: abfss://lake@acme.dfs.core.windows.net/gold/g02
+    properties:
+      - name: customer_id
+        physicalType: bigint
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: country_code
+        physicalType: string
+      - name: orders
+        physicalType: bigint
+      - name: last_ordered_at
+        physicalType: timestamp
+      - name: status
+        physicalType: string

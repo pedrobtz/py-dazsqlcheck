@@ -5,6 +5,7 @@ in the process that traces one function. SQLFrame turns a misspelled attribute i
 and picks a side for an ambiguous one. Here each of those is a finding.
 """
 
+import copy
 import difflib
 import importlib
 import re
@@ -31,6 +32,7 @@ from dazsqlcheck.plan import (
     Unreadable,
     Unresolved,
     declared,
+    struct_fields,
 )
 from dazsqlcheck.report import ERROR, WARNING, Finding
 from dazsqlcheck.types import normalise
@@ -53,6 +55,7 @@ _SELECT = Operation.SELECT
 _LIBRARIES = tuple(
     str(Path(module.__file__ or "").parent) for module in (sqlframe, sqlglot, sys.modules[__name__])
 )
+_DIGIT = re.compile(r"\d\w*")
 _MADE_UP = re.compile(r"\w+__\w*__")  # SQLFrame's names: sum__amount__
 _WORD = re.compile(r"[a-z_][a-z0-9_]*")
 
@@ -176,6 +179,22 @@ class Recorder:
         except Unreadable as error:
             self.fail("not-checked", f"the query cannot be analysed: {error}")
 
+    def fields(self, query: exp.Expression, path: list[str]) -> list[str]:
+        """The fields of a struct, given as a column and the fields that lead to it."""
+        relation = self.read(query, record=False)
+        output = next((o for o in relation if o.name.lower() == path[0].lower()), None)
+        if output is None:
+            self.unresolved(path[0], [o.name for o in relation], False)
+        try:
+            known, found = struct_fields(output.type, path[1:])
+        except Unresolved as error:
+            self.unresolved(error.name, error.candidates, False)
+        if not known:
+            self.unsupported(f"{'.'.join(path)}.*, when the type of {path[0]} is not known,")
+        if found is None:
+            self.fail("unknown-column", f"{'.'.join(path)}.* needs a struct")
+        return found
+
     def unresolved(self, name: str, candidates: Iterable[str], ambiguous: bool) -> NoReturn:
         if ambiguous:
             self.fail(
@@ -292,6 +311,7 @@ def install(recorder: Recorder) -> Session:
     _fix_branches()
     _fix_type_names()
     _fix_star()
+    _fix_numbers()
     _dataframe(recorder)
     _grouped(recorder)
     _session(recorder, session)
@@ -344,7 +364,10 @@ def _fix_aliases() -> None:
 
     def replace(session: Any, context: Any, id: exp.Identifier, **options: Any) -> None:
         parent = id.parent
-        if isinstance(parent, exp.Column | exp.Alias | exp.Lambda) and id.arg_key != "table":
+        if isinstance(parent, exp.Column):
+            if len(parent.parts) == 1 or parent.parts[0] is not id:
+                return  # in `o.address.city` only `o` can be an alias
+        elif isinstance(parent, exp.Alias | exp.Lambda):
             return
         original(session, context, id, **options)
 
@@ -391,6 +414,17 @@ def _fix_type_names() -> None:
     T.StructType.fieldNames = lambda self: [field.name for field in self.fields]
 
 
+def _fix_numbers() -> None:
+    """Take text that starts with a digit for a name, as Spark does: a pivot makes such columns."""
+    col, ensure = F.col, Column.ensure_col  # the second finds a `col` of its own
+
+    def name(value: Any) -> Any:
+        return _quoted(value) if isinstance(value, str) and _DIGIT.fullmatch(value) else value
+
+    F.col = F.column = lambda value: col(name(value))
+    Column.ensure_col = staticmethod(lambda value: ensure(name(value)))
+
+
 def _fix_star() -> None:
     """Expand ``o.*`` without quoting a name twice."""
     original = DataFrame._expand_star
@@ -404,6 +438,75 @@ def _fix_star() -> None:
         return found
 
     DataFrame._expand_star = expand
+
+
+def _aliased(frame: Any) -> dict[str, list[str]]:
+    """The columns that each alias of a DataFrame still names, as `alias.*` does in Spark."""
+    return vars(frame).get("_dazsqlcheck_aliased", {})
+
+
+def _follow_aliases(
+    frame: Any, group: Any, result: Any, called: str, args: Any, kwargs: Any
+) -> None:
+    """Work out what the aliases name after a step. A column that is computed belongs to none."""
+    before = dict(_aliased(frame))
+    values = [*args, *kwargs.values()]
+    present = [name.lower() for name in result._columns]
+    if called == "alias":
+        before = {values[0].lower(): present}
+    elif called == "join":
+        before |= _aliased(values[0])
+    elif called.startswith("withColumn"):
+        changed = values[0] if isinstance(values[0], dict) else values[:1]
+        lost = {name.lower() for name in changed}
+        before = {a: [n for n in names if n not in lost] for a, names in before.items()}
+    elif called == "select" or group is not None:
+        kept = _flat(values if group is None else group.group_by_cols)
+        bare = [c for c in kept if isinstance(c, exp.Column)]
+        if not any(isinstance(c, exp.Star) for c in kept):
+            before = {
+                a: [n for n in names if any(_is_from(c, a, n, before) for c in bare)]
+                for a, names in before.items()
+            }
+    result._dazsqlcheck_aliased = {
+        alias: [name for name in names if name in present] for alias, names in before.items()
+    }
+
+
+def _flat(values: Any) -> list[exp.Expression]:
+    if isinstance(values, list | tuple):
+        return [found for value in values for found in _flat(value)]
+    return [Column.ensure_col(values).expression]
+
+
+def _is_from(column: exp.Column, alias: str, name: str, aliases: dict[str, list[str]]) -> bool:
+    other = column.table.lower()
+    return column.name.lower() == name and (other == alias or other not in aliases)
+
+
+def _spell_out_stars(recorder: Recorder, frame: Any, value: Any) -> list[Any]:
+    """Replace `alias.*` and `struct.*` with the columns Spark takes them for."""
+    if isinstance(value, list | tuple):
+        return [found for item in value for found in _spell_out_stars(recorder, frame, item)]
+    if not isinstance(value, Column) and not (isinstance(value, str) and value.endswith(".*")):
+        return [value]
+    star = Column.ensure_col(value).expression
+    if not isinstance(star, exp.Column) or not isinstance(star.this, exp.Star) or not star.table:
+        return [value]
+    *path, _ = [part.name for part in star.parts]
+    names = _aliased(frame).get(path[0].lower())
+    if names is not None and len(path) == 1:
+        columns = [name.lower() for name in frame._columns]
+        return [
+            F.col(_quoted(n) if columns.count(n) == 1 else f"{path[0]}.{_quoted(n)}") for n in names
+        ]
+    inside = path[1:] if names is not None else path
+    fields = recorder.fields(frame.expression, inside)
+    # An alias in quotes is not recognised as one.
+    prefix = ".".join(
+        [path[0], *map(_quoted, path[1:])] if names is not None else map(_quoted, path)
+    )
+    return [F.col(f"{prefix}.{_quoted(field)}").alias(_quoted(field)) for field in fields]
 
 
 def _named_as_spark(recorder: Recorder, frame: Any, value: Any) -> Any:
@@ -546,7 +649,7 @@ def _dataframe(recorder: Recorder) -> None:
     for name, method in methods.items():
         if name in _FILTERS or name in _SORTS:
             method = _over_dropped_columns(recorder, method, name in _FILTERS)
-        setattr(DataFrame, name, _step(recorder, method, _NAMES.get(name), name in _NAMING))
+        setattr(DataFrame, name, _step(recorder, method, _NAMES.get(name), name in _NAMING, name))
     for name, returned in _ACTIONS.items():
         setattr(DataFrame, name, _action(recorder, name, returned))
     for name in ("show", "printSchema", "explain"):
@@ -600,21 +703,33 @@ def _refuse(recorder: Recorder, what: str) -> Callable[[Any], NoReturn]:
     return lambda self: recorder.unsupported(what)
 
 
-def _step(recorder: Recorder, method: Any, names: Any = None, renames: bool = False) -> Any:
+def _step(
+    recorder: Recorder, method: Any, names: Any = None, renames: bool = False, called: str = ""
+) -> Any:
     """Wrap a method so that a call from the user's code is checked as it is made."""
 
     def call(self: Any, *args: Any, **kwargs: Any) -> Any:
         if recorder.busy:
             return method(self, *args, **kwargs)
         with recorder.step():
+            frame = self if isinstance(self, DataFrame) else self._df
+            if called == "select":
+                args = tuple(_spell_out_stars(recorder, frame, args))
             if names:
                 names(recorder, self, *args, **kwargs)
             if renames:
-                frame = self if isinstance(self, DataFrame) else self._df
                 args = tuple(_named_as_spark(recorder, frame, arg) for arg in args)
             result = method(self, *args, **kwargs)
             if isinstance(result, DataFrame):
                 recorder.read(result.expression)
+                for name, shown in result.display_name_mapping.items():
+                    last = name.split(".")[-1]
+                    if shown.lower().endswith(f".{last.lower()}"):  # `o.x` is called x
+                        result.display_name_mapping[name] = shown[-len(last) :]
+                group = None if self is frame else self
+                _follow_aliases(frame, group, result, called, args, kwargs)
+            elif isinstance(result, GroupedData):
+                result._df._dazsqlcheck_aliased = _aliased(frame)
             return result
 
     # SQLFrame calls `df.select.__wrapped__` to get past its own decorator.
@@ -679,6 +794,7 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
     def select_expr(self: Any, *texts: Any) -> Any:
         flat = [t for text in texts for t in (text if isinstance(text, list) else [text])]
         columns = [t if t.strip() == "*" else F.expr(t) for t in flat]
+        columns = _spell_out_stars(recorder, self, columns)
         _check_names(recorder, self, columns)
         return self.select(*columns)
 
@@ -799,6 +915,30 @@ def _grouped(recorder: Recorder) -> None:
     def applied(self: Any, name: str, columns: Any) -> Any:
         return _named_as_spark(recorder, self._df, list(apply(self, name, columns)))
 
+    aggregate = GroupedData.agg
+
+    def agg(self: Any, *columns: Any) -> Any:
+        if self.pivot_col is None:
+            return aggregate(self, *columns)
+        # SQLFrame's PIVOT loses the name of a computed group and repeats a counted column. No
+        # rows are ever read, so each value's column may as well be the whole aggregate.
+        if columns and isinstance(columns[0], dict):
+            columns = tuple(getattr(F, how)(name) for name, how in columns[0].items())
+            columns = tuple(_named_as_spark(recorder, self._df, columns))
+        made = [
+            Column(c.expression.unalias().copy()).alias(
+                _quoted(value if len(columns) == 1 else f"{value}_{c.expression.alias}")
+            )
+            for value in (
+                str(v).lower() if isinstance(v, bool) else str(v) for v in self.pivot_values
+            )
+            for c in columns
+        ]
+        plain = copy.copy(self)
+        plain.pivot_col = plain.pivot_values = None
+        return aggregate(plain, *made)
+
+    GroupedData.agg = agg
     GroupedData._get_function_applied_columns = applied
     for name in ("agg", "count", "mean", "avg", "max", "min", "sum"):
         method = getattr(GroupedData, name)

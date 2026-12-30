@@ -101,6 +101,8 @@ name the library's functions that open tables in `pyproject.toml`:
 The value may also be a table's location, or `"module:function"`: a function of yours that
 gets the call's arguments and returns a name or a location.
 
+[`examples/retail`](https://github.com/pedrobtz/py-dazsqlcheck/tree/main/examples/retail) is a whole project checked this way.
+
 What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are
 errors, and code behind `count()` or `collect()` gives a warning, because it ran with a
 made-up value.
