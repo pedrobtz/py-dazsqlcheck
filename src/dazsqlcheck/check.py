@@ -15,7 +15,7 @@ from typing import Any
 from dazsqlcheck.contract import Contract
 from dazsqlcheck.errors import DazsqlcheckError
 from dazsqlcheck.model import Relationship, Table
-from dazsqlcheck.report import ALLOWABLE, ERROR, Finding, Report, allow
+from dazsqlcheck.report import ALLOWABLE, ERROR, Finding, Reasons, Report, allow
 
 # Named in the design for later. Taking them for parameters now would change meaning then.
 _LATER = ("returns", "writes")
@@ -58,7 +58,7 @@ def check(
     *,
     tables: Mapping[str, str] | None = None,
     args: Mapping[str, Any] | None = None,
-    allow: Mapping[str, str] | None = None,
+    allow: Mapping[str, str | Mapping[str, str]] | None = None,
     **bindings: str,
 ) -> Report:
     """Run a function on empty stand-ins for its tables, and check the queries it builds.
@@ -66,7 +66,8 @@ def check(
     ``function`` is a function defined at the top of a module, or ``"module:function"``, which
     does not import the module here. Name the table of each DataFrame parameter as a keyword,
     or in ``tables``. ``args`` gives values to other parameters. ``allow`` maps a rule to the
-    reason why its findings are accepted.
+    reason why its findings are accepted. For ``undeclared-join`` it may map single joins to
+    reasons, each named as the report writes it: ``{"a.x = b.y": "reason"}``.
 
     The function really runs, in another process, with Spark's reads and writes replaced.
     """
@@ -110,13 +111,18 @@ def check(
 _allow = allow  # `check` has a parameter of this name
 
 
-def _reasons(given: Mapping[str, str]) -> dict[str, str]:
-    for rule, reason in given.items():
+def _reasons(given: Mapping[str, str | Mapping[str, str]]) -> Reasons:
+    result: Reasons = {}
+    for rule, value in given.items():
         if rule not in ALLOWABLE:
             raise ValueError(f"allow: {rule} cannot be allowed, only {', '.join(ALLOWABLE)}")
-        if not isinstance(reason, str) or not reason.strip():
+        if isinstance(value, Mapping) and rule != "undeclared-join":
+            raise ValueError(f"allow: give one reason for {rule}, not one for each finding")
+        reasons = list(value.values()) if isinstance(value, Mapping) else [value]
+        if not reasons or any(not isinstance(r, str) or not r.strip() for r in reasons):
             raise ValueError(f"allow: give a reason for {rule}")
-    return dict(given)
+        result[rule] = dict(value) if isinstance(value, Mapping) else value
+    return result
 
 
 def _locate(function: Callable[..., Any] | str) -> tuple[str, str, str | None]:

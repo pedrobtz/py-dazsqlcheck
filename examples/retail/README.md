@@ -15,6 +15,6 @@ uv run --project ../.. pytest
 | `make_contract.py` | Writes the contract with `init_contract()`, then declares the keys |
 | `tests/test_jobs.py` | One check per job. Read this first |
 
-Seven jobs join on something no relationship describes, such as an exchange rate by day, and
-say why with `allow`. `tests/test_retail.py` in the repository plants mistakes in these jobs,
+Six jobs join on something no relationship describes, such as an exchange rate by day, and
+name that join and say why with `allow`. `tests/test_retail.py` in the repository plants mistakes in these jobs,
 and lists those that are found and those that are not yet.

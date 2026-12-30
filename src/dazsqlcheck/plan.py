@@ -18,6 +18,7 @@ from dazsqlcheck.model import Relationship
 
 _NAMED = re.compile(r"(?:Unknown column: |Column )[`'\"]*(?P<name>[^`'\"]+?)[`'\"]*(?:$| |\.)")
 _JOIN = "dazsqlcheck_join"
+SUBTOTALS = "dazsqlcheck_subtotals"  # marks a GROUP BY that stands for a rollup or a cube
 
 
 class Unreadable(Exception):
@@ -57,7 +58,15 @@ class Output:
     type: str | None = None
 
 
-Relation = tuple[Output, ...]
+class Relation(tuple[Output, ...]):
+    """The columns of a step. ``group`` names some that no two rows have in common, if known."""
+
+    group: frozenset[str]
+
+    def __new__(cls, outputs: Iterable[Output] = (), group: Iterable[str] = ()) -> "Relation":
+        made = super().__new__(cls, outputs)
+        made.group = frozenset(group)
+        return made
 
 
 @dataclass(frozen=True)
@@ -75,6 +84,9 @@ class Join:
 
     equalities: tuple[Equality, ...]
     has_condition: bool
+    # The columns of which each side has one row per value, if they are the same columns of one
+    # table. Such a join repeats no row.
+    per_group: tuple[Origin, ...] = ()
 
 
 class Plans:
@@ -122,9 +134,10 @@ class Plans:
                 # Holding the node keeps its id from being used again.
                 self._known[id(step.this)] = step.this, relation
             if renamed := step.args["alias"].args.get("columns"):
-                relation = tuple(
-                    replace(output, name=new.name)
-                    for output, new in zip(relation, renamed, strict=True)
+                names = {o.name: new.name for o, new in zip(relation, renamed, strict=True)}
+                relation = Relation(
+                    (replace(output, name=names[output.name]) for output in relation),
+                    (names[name] for name in relation.group),
                 )
             known[step.alias] = relation
         return known
@@ -169,7 +182,7 @@ class Plans:
         condition = join.args.get("on")
         if condition is None and (where := scope.expression.args.get("where")):
             condition = where.this  # FROM a, b WHERE a.x = b.x
-        found = []
+        found, pairs = [], []
         for part in _all_of(condition):
             if not isinstance(part, exp.EQ | exp.NullSafeEQ):
                 continue
@@ -182,7 +195,25 @@ class Plans:
                 continue  # compared with a constant
             left, right = (_origin(side, scope, known) for side in sides)
             found.append(Equality(left, right, (_name(sides[0]), _name(sides[1]))))
-        self._on_join(Join(tuple(found), condition is not None))
+            if left and right and str(left) == str(right):
+                pairs.append((*sides, left))
+        self._on_join(Join(tuple(found), condition is not None, _per_group(pairs, scope, known)))
+
+
+def _per_group(
+    pairs: list[tuple[exp.Expression, exp.Expression, Origin]],
+    scope: Scope,
+    known: Mapping[str, Relation],
+) -> tuple[Origin, ...]:
+    """The columns by which both sides are grouped, if the pairs compare all of them."""
+    for side in (0, 1):
+        inputs = {pair[side].table for pair in pairs}
+        if len(inputs) != 1:
+            return ()
+        group = _source(inputs.pop(), scope, known).group
+        if not group or not group <= {pair[side].name for pair in pairs}:
+            return ()
+    return tuple(origin for *_, origin in pairs)
 
 
 def declared(join: Join, relationships: Iterable[Relationship]) -> Relationship | None:
@@ -244,7 +275,7 @@ def _parsed(kind: str | None) -> exp.DataType:
 def _outputs(scope: Scope, known: Mapping[str, Relation]) -> Relation:
     if scope.set_operation_scopes:
         left, right = (_outputs(side, known) for side in scope.set_operation_scopes)
-        return tuple(_either(a, b) for a, b in zip(left, right, strict=False))
+        return Relation(_either(a, b) for a, b in zip(left, right, strict=False))
     result = []
     for column in scope.expression.selects:
         value = column.unalias()
@@ -255,7 +286,38 @@ def _outputs(scope: Scope, known: Mapping[str, Relation]) -> Relation:
         else:
             found = _output(value, scope, known)
             result.append(Output(column.alias_or_name, found.origin, found.type))
-    return tuple(result)
+    return Relation(result, _group(scope, known))
+
+
+def _group(scope: Scope, known: Mapping[str, Relation]) -> set[str]:
+    """Output columns that no two rows have in common, by a GROUP BY here or before."""
+    query = scope.expression
+    if not isinstance(query, exp.Select) or any(
+        query.args.get(part) for part in ("joins", "laterals", "pivots")
+    ):
+        return set()
+    if any(column.find(exp.UDTF, exp.Anonymous) for column in query.selects):
+        return set()  # may give several rows for one
+    names = {column.unalias(): column.alias_or_name for column in reversed(query.selects)}
+    group = query.args.get("group")
+    if group is None:
+        [name] = scope.selected_sources or [""]
+        wanted = [exp.column(column, table=name) for column in _source(name, scope, known).group]
+    elif group.meta.get(SUBTOTALS) or any(v for k, v in group.args.items() if k != "expressions"):
+        return set()
+    else:
+        wanted = group.expressions
+    return {names[value] for value in wanted} if all(v in names for v in wanted) else set()
+
+
+def _source(name: str, scope: Scope, known: Mapping[str, Relation]) -> Relation:
+    """What an input of a query gives."""
+    source = scope.sources.get(name)
+    if isinstance(source, exp.Table) and not source.args.get("pivots"):
+        return known.get(source.name, Relation())
+    if isinstance(source, Scope) and not source.pivots:
+        return _outputs(source, known)
+    return Relation()
 
 
 def _either(left: Output, right: Output) -> Output:
@@ -275,14 +337,7 @@ def _output(value: exp.Expression, scope: Scope, known: Mapping[str, Relation]) 
         return Output("", None, _json_type(value))
     if not isinstance(value, exp.Column) or value.name == "*":
         return Output("")
-    source = scope.sources.get(value.table)
-    if isinstance(source, exp.Table):
-        relation: Relation = known.get(source.name, ())
-    elif isinstance(source, Scope) and not source.pivots:
-        relation = _outputs(source, known)
-    else:
-        return Output("")
-    found = [output for output in relation if output.name == value.name]
+    found = [output for output in _source(value.table, scope, known) if output.name == value.name]
     if len(found) != 1:
         return Output("")
     [output] = found
@@ -373,4 +428,9 @@ def _inputs(value: exp.Expression) -> set[str]:
 
 
 def _name(value: exp.Expression) -> str:
-    return value.name if isinstance(value, exp.Column) else value.sql("spark")
+    if isinstance(value, exp.Column):
+        return value.name
+    plain = value.copy()
+    for column in plain.find_all(exp.Column):
+        column.set("table", None)  # the name of a step, which means nothing to the user
+    return plain.sql("spark")

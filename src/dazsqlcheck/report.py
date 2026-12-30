@@ -24,6 +24,7 @@ class Finding:
     file: str | None = None
     line: int | None = None
     reason: str | None = None
+    about: str | None = None  # what `allow` calls it, when a rule can be allowed in part
 
     def __str__(self) -> str:
         place = f"  {self.file}:{self.line}" if self.file else ""
@@ -87,13 +88,29 @@ class Report:
         return f"<Report {self.function}: {len(self._findings)} findings>"
 
 
-def allow(findings: list[Finding], reasons: dict[str, str]) -> list[Finding]:
-    """Mark the findings of the allowed rules, and report an allowance that matches none."""
-    result = [
-        replace(f, severity=ALLOWED, reason=reasons[f.rule]) if f.rule in reasons else f
-        for f in findings
-    ]
-    for rule in reasons:
-        if all(f.rule != rule for f in findings):
-            result.append(Finding("unused-allow", WARNING, f"no {rule} was found: remove it"))
+Reasons = dict[str, str | dict[str, str]]
+
+
+def allow(findings: list[Finding], reasons: Reasons) -> list[Finding]:
+    """Mark the findings that are allowed, and report an allowance that matches none."""
+    result = list(findings)
+    for rule, given in reasons.items():
+        for about, reason in given.items() if isinstance(given, dict) else [(None, given)]:
+            found = [
+                i
+                for i, f in enumerate(findings)
+                if f.rule == rule and (about is None or _parts(about) == _parts(f.about or ""))
+            ]
+            for i in found:
+                result[i] = replace(findings[i], severity=ALLOWED, reason=reason)
+            if not found:
+                on = f" on {about}" if about else ""
+                message = f"no {rule}{on} was found: remove it"
+                result.append(Finding("unused-allow", WARNING, message))
     return result
+
+
+def _parts(about: str) -> list[list[str]]:
+    """The equalities of a join, whatever their order and that of their sides."""
+    text = " ".join(about.lower().split())
+    return sorted(sorted(pair.split(" = ")) for pair in text.split(" and "))

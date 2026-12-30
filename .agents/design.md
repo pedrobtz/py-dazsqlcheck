@@ -1005,7 +1005,10 @@ Errors:
   or declared columns differ.
 - `undeclared-join`: a join's equalities follow no declared relationship, or
   only part of a composite one. A warning until 2026-12-30: Stage 2 has to fail
-  on it, and nothing unproven may pass (D13).
+  on it, and nothing unproven may pass (D13). Since 2026-12-30 a join is also
+  accepted if it compares the same columns of one table and each side has one
+  row per value of them, by a GROUP BY: it repeats no row. Ranking to one row,
+  and a group joined back to its source, wait for Stage 3.
 - `not-checked`: the function could not be bound or traced, or produced
   nothing to check. Also an error since 2026-12-30, for `check()`: a test that
   checks nothing must not pass. For candidates that the command line finds by
@@ -1140,10 +1143,13 @@ configuration, or on the line, as
 `# dazsqlcheck: allow[many-to-many] one row per pair is intended`.
 A reason is required. `check(allow=...)` was built in Stage 2, for
 `undeclared-join`, `action` and `unknown` only (2026-12-30): the other rules
-stop the trace, so allowing one would pass code that was never seen. It covers
-every finding of the rule in the function; a single line waits for Stage 7. An
-allowance that matches nothing is reported, so
-none outlives its cause. `--baseline` records today's findings for a
+stop the trace, so allowing one would pass code that was never seen. A
+reason for the rule covers all its findings in the function. An undeclared
+join may be named instead, by the columns the report prints:
+`{"undeclared-join": {"a.x = b.y": "reason"}}`. All of its equalities have to
+match, so losing one of them is reported again (2026-12-30, after §14 showed
+that a rule-wide reason hid four mistakes). An allowance that matches nothing
+is reported, so none outlives its cause. `--baseline` records today's findings for a
 codebase adopting the tool, and later runs fail only on new ones.
 
 ### 9.5 Later: the contract inside PySpark code
@@ -1377,15 +1383,17 @@ allowed. It says nothing about K1, because its author knew this package.
 - At first 9 of 19 runs had no finding. Three jobs met defects: `alias.*` after
   a new column, `struct.*`, and a pivot. They are fixed, with Spark's own
   answers as the expected ones.
-- Now 10 have none, 7 need an undeclared join allowed, 1 an action, and 1 uses
-  MERGE, which cannot be checked.
+- Then 10 had none, 7 needed an undeclared join allowed, 1 an action, and 1
+  used MERGE, which cannot be checked. Since joins of two groups are accepted
+  (§8) it is 11 and 6.
 - 8 of 25 joins, all correct, follow no declared relationship. Two compare a
   table's column with itself, after each side was grouped or ranked by it; two
   look up a rate by a computed day; one is a validity period; three compare
   visitors, similar names and an id from JSON. This is K6's noise.
 - Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
   one follows another declared relationship, and four are hidden because
-  `allow` covers every join of a function.
+  `allow` covered every join of a function. Joins are now allowed one by one,
+  and of 27 mistakes 24 are found.
 - If CI lacks the library that opens tables, a module that also imported its
   write function could not be checked: 5 of 19 runs had no finding. With
   writers declared (§5.1) it is 9, against 10 with the library.

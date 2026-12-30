@@ -4,7 +4,8 @@
 
 - `check()` runs a PySpark function on empty stand-ins for its tables, without Spark or
   Java, and reports unknown and ambiguous columns, unknown tables and joins that follow no
-  declared relationship. `Report.assert_ok()` fails the test.
+  declared relationship. `Report.assert_ok()` fails the test. `allow` accepts a single join,
+  or a rule, for a stated reason.
 - A pytest plugin fails a test that makes a report and never looks at it.
 - `examples/retail`: 18 jobs of a made-up retailer, with their contract and tests.
 - `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries

@@ -24,6 +24,7 @@ from sqlglot.tokens import Tokenizer
 
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
 from dazsqlcheck.plan import (
+    SUBTOTALS,
     Join,
     Origin,
     Output,
@@ -133,7 +134,7 @@ class Recorder:
         self._place: tuple[str | None, int | None] = (None, None)
         for number, table in enumerate(tables):
             self.stored[table.name] = name = f"dazsqlcheck_{number}"
-            self.plans.sources[name] = tuple(
+            self.plans.sources[name] = Relation(
                 Output(c.name.lower(), Origin(table.name, c.name), c.type) for c in table.columns
             )
 
@@ -146,9 +147,9 @@ class Recorder:
         finally:
             self.busy = False
 
-    def add(self, rule: str, severity: str, message: str) -> Finding:
+    def add(self, rule: str, severity: str, message: str, about: str | None = None) -> Finding:
         file, line = self._place if self.busy else place()
-        finding = Finding(rule, severity, message, file, line)
+        finding = Finding(rule, severity, message, file, line, about=about)
         # A loop repeats itself, and each later step holds the unknown fields of this one.
         known = [f for f in self.findings if (f.rule, f.message) == (rule, message)]
         if finding not in known and not (known and rule == "unknown"):
@@ -222,13 +223,20 @@ class Recorder:
         if found:
             self.proven.append(f"join {file}:{line}  {found}, declared")
             return
-        self.add("undeclared-join", ERROR, self._why(join))
+        if join.per_group:
+            each = " and ".join(map(str, join.per_group))
+            self.proven.append(f"join {file}:{line}  both sides have one row per {each}")
+            return
+        self.add("undeclared-join", ERROR, *self._why(join))
 
-    def _why(self, join: Join) -> str:
+    def _why(self, join: Join) -> tuple[str, str]:
+        """What is wrong with a join, and what `allow` calls it."""
         if not join.equalities:
             if join.has_condition:
-                return "the join sets no column of one side equal to a column of the other"
-            return "the join has no condition: each row meets every row"
+                why = "no equality: it sets no column of one side equal to one of the other"
+            else:
+                why = "no condition: each row meets every row"
+            return f"the join has {why}", why.split(":")[0]
         pairs = [
             " = ".join(
                 str(origin) if origin else f"{name} (computed)"
@@ -236,12 +244,13 @@ class Recorder:
             )
             for e in join.equalities
         ]
-        message = f"no declared relationship covers {' and '.join(pairs)}"
+        about = " and ".join(pairs)
+        message = f"no declared relationship covers {about}"
         if any(e.left is None or e.right is None for e in join.equalities):
-            return message
+            return message, about
         tables = {o.table for e in join.equalities for o in (e.left, e.right) if o}
         near = [r for r in self.relationships if {r.table, r.to_table} == tables]
-        return message + "".join(f"\ndeclared between them: {link}" for link in near)
+        return message + "".join(f"\ndeclared between them: {link}" for link in near), about
 
     # Tables
 
@@ -802,8 +811,10 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
         return _opaque(recorder, self.session, "mapInPandas", schema)
 
     def rollup(self: Any, *columns: Any) -> Any:
-        # The columns are those of groupBy, and stage 3 will need to know that it is not one.
-        return self.groupBy(*columns)
+        # The columns are those of groupBy, but the groups are not one row per value.
+        group = self.groupBy(*columns)
+        group._dazsqlcheck_subtotals = True
+        return group
 
     return {
         "withColumnsRenamed": renamed,
@@ -919,7 +930,10 @@ def _grouped(recorder: Recorder) -> None:
 
     def agg(self: Any, *columns: Any) -> Any:
         if self.pivot_col is None:
-            return aggregate(self, *columns)
+            result = aggregate(self, *columns)
+            if vars(self).get("_dazsqlcheck_subtotals"):
+                result.expression.args["group"].meta[SUBTOTALS] = True
+            return result
         # SQLFrame's PIVOT loses the name of a computed group and repeats a counted column. No
         # rows are ever read, so each value's column may as well be the whole aggregate.
         if columns and isinstance(columns[0], dict):
