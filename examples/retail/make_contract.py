@@ -88,6 +88,7 @@ RELATIONSHIPS = [
     ("stock_movements.product_id", "products.product_id"),
     ("stock_movements.store_id", "stores.store_id"),
     ("web_events.customer_id", "customers.customer_id"),
+    ("customer_summary.customer_id", "customers.customer_id"),
 ]
 
 

@@ -365,6 +365,9 @@ schema:
         required: true
         primaryKey: true
         primaryKeyPosition: 1
+        relationships:
+          - type: foreignKey
+            to: customers.customer_id
       - name: country_code
         physicalType: string
       - name: orders

@@ -50,7 +50,7 @@ def test_the_example_without_the_company_library(copy):
             '[tool.dazsqlcheck.readers]\n"acme.lake.read_table" = "{0}"\n'
             '[tool.dazsqlcheck.writers]\n"acme.lake.write_table" = "{1}"\n'
         )
-    done = run(copy, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", "not merge")
+    done = run(copy, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", "not in_full")
     failed = [line for line in done.stdout.splitlines() if line.startswith("FAILED")]
     assert len(failed) == 1, done.stdout
     assert "customers:refresh_customer_summary" in failed[0]
@@ -73,6 +73,11 @@ FAULTS = [
     ("customers:segment_at_order", '"h.segment"', '"h.segmnt"', TYPO),
     ("customers:refresh_customer_summary", 'customers.join(activity, "customer_id", "left")',
      'customers.join(activity, customers.customer_id == activity.orders, "left")', JOIN),
+    ("customers:refresh_customer_summary", '"t.customer_id = s.customer_id"',
+     '"t.customer_id = s.orders"', JOIN),
+    ("customers:refresh_customer_summary", "t.status <> s.status", "t.state <> s.status", TYPO),
+    ("customers:refresh_customer_summary", '"orders", "last_ordered_at", "status")',
+     '"orders", "status")', TYPO),
     ("customers:customers_without_orders", 'filter("marketing_opt_in")', 'filter("opt_in")', TYPO),
     ("customers:customers_without_orders", 'join(orders, "customer_id", "left_anti")',
      'join(orders, customers.customer_id == orders.order_id, "left_anti")', JOIN),

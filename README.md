@@ -117,7 +117,10 @@ What else a module imports from that library matters only to the functions that 
 
 [`examples/retail`](https://github.com/pedrobtz/py-dazsqlcheck/tree/main/examples/retail) is a whole project checked this way.
 
-What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are
+A `MERGE` is checked too. Its condition is a join like any other, so upserting `orders` into
+a table `orders_gold` needs a relationship between their keys.
+
+What cannot be checked is reported, never passed over: RDDs, `UPDATE` and Java calls are
 errors, and code behind `count()` or `collect()` gives a warning, because it ran with a
 made-up value.
 

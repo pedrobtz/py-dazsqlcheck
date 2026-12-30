@@ -614,6 +614,30 @@ def test_a_composite_key_split_over_two_instances_is_not_declared(job):
     assert rules(report) == ["undeclared-join"] * 2, str(report)
 
 
+def test_a_step_in_sql_named_like_the_table_it_reads(job):
+    source = """
+        def f(spark: SparkSession):
+            return spark.sql("WITH orders AS (SELECT order_id, 1 AS n FROM orders) "
+                             "SELECT orders.COLUMN FROM orders")
+        """
+    assert job(source.replace("COLUMN", "n")).findings == ()
+    assert rules(job(source.replace("COLUMN", "amount"))) == ["unknown-column"]
+
+
+def test_a_step_in_sql_and_an_alias_of_one_name(job):
+    source = """
+        def f(spark: SparkSession, customers: DataFrame):
+            made = spark.sql("WITH c AS (SELECT * FROM orders), d AS (SELECT * FROM c) "
+                             "SELECT c.order_id, d.customer_id FROM c "
+                             "JOIN d ON c.customer_id = d.customer_id").alias("c")
+            return made.join(customers.alias("d"), F.col("c.customer_id") == F.col("d.customer_id")
+                             ).select("c.order_id", "d.COLUMN")
+        """
+    allow = {"undeclared-join": {"orders.customer_id = orders.customer_id": "a test"}}
+    assert job(source.replace("COLUMN", "country"), allow=allow).ok
+    assert rules(job(source.replace("COLUMN", "order_id"), allow=allow))[1:] == ["unknown-column"]
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -655,6 +679,245 @@ def test_a_new_relationship_in_memory_is_used(job, tmp_path):
 
 
 # Binding
+
+
+# MERGE. What passes and what fails is what Delta 4.5 did with the same statements.
+
+MERGE = """
+    from delta.tables import DeltaTable
+    def f(spark: SparkSession, orders: DataFrame, order_items: DataFrame, customers: DataFrame):
+        spark.table("orders").filter("amount > 0").createOrReplaceTempView("updates")
+        target = DeltaTable.forName(spark, "order_items").alias("t")
+        source = orders.withColumn("line_no", F.lit(1)).withColumn("extra", F.lit(2)).alias("s")
+        like = source.withColumn("qty", F.lit(3)).alias("s")
+        narrow = orders.select("order_id", F.lit(1).alias("line_no")).alias("s")
+        on = "t.order_id = s.order_id"
+        BODY
+    """
+
+MERGES = {
+    "explicit": """target.merge(source, on).whenMatchedUpdate(set={"qty": "s.extra"}).execute()""",
+    "every clause": """(target.merge(source, on)
+            .whenMatchedDelete("s.amount is null")
+            .whenMatchedUpdate("t.qty <> s.extra", {"t.qty": F.col("s.extra") + F.col("t.qty")})
+            .whenNotMatchedInsert(values={"order_id": "order_id", "t.line_no": "s.line_no"})
+            .whenNotMatchedBySourceUpdate(condition="qty is null", set={"qty": "t.qty + 1"})
+            .whenNotMatchedBySourceDelete().execute())""",
+    "columns": """target.merge(source, F.col("t.order_id") == F.col("s.order_id")).whenMatchedDelete(
+            F.col("s.extra") > 1).execute()""",
+    "by the frames": """a = DeltaTable.forName(spark, "order_items")
+        a.merge(orders, a.toDF()["order_id"] == orders["order_id"]).whenMatchedUpdate(
+            set={"qty": orders["customer_id"]}).execute()""",
+    "a name of one side": """target.merge(source, on).whenMatchedUpdate(
+            set={"qty": "extra"}).execute()""",
+    "a struct field": """DeltaTable.forName(spark, "orders").alias("t").merge(
+            customers.alias("s"), "t.customer_id = s.customer_id").whenMatchedUpdate(
+            set={"address.city": "s.country", "t.address.zip": F.lit("1")}).execute()""",
+    "new columns, by evolution": """target.merge(source, on).withSchemaEvolution().whenMatchedUpdate(
+            set={"extra": "s.extra"}).whenNotMatchedInsert(
+            values={"order_id": "s.order_id", "extra": "s.extra"}).execute()""",
+    "fewer columns, by evolution": """target.merge(narrow, on).whenMatchedUpdateAll(
+            ).whenNotMatchedInsertAll().withSchemaEvolution().execute()""",
+    "evolution by a setting": """spark.conf.set(
+            "spark.databricks.delta.schema.autoMerge.enabled", "true")
+        target.merge(narrow, on).whenMatchedUpdateAll().execute()""",
+    "evolution by a setting of the session": """SparkSession.builder.config(
+            "spark.databricks.delta.schema.autoMerge.enabled", True).getOrCreate()
+        target.merge(narrow, on).whenMatchedUpdateAll().execute()""",
+    "its result": """target.merge(source, on).whenMatchedDelete().execute().select(
+            "num_affected_rows", "num_deleted_rows")""",
+    "sql": """spark.sql('''MERGE INTO main.sales.order_items t USING orders s ON t.order_id = s.order_id
+            WHEN MATCHED AND s.amount > 0 THEN UPDATE SET t.qty = s.customer_id
+            WHEN MATCHED THEN DELETE
+            WHEN NOT MATCHED THEN INSERT (order_id, qty) VALUES (s.order_id, 1)
+            WHEN NOT MATCHED BY SOURCE AND t.qty = 1 THEN UPDATE SET qty = 0''')""",
+    "sql without aliases": """spark.sql("MERGE INTO order_items USING updates ON "
+            "order_items.order_id = updates.order_id WHEN MATCHED THEN DELETE")""",
+    "sql, a query and stars": """spark.sql("MERGE INTO order_items t USING "
+            "(SELECT order_id, 1 AS line_no, 2 AS qty FROM orders) s ON t.order_id = s.order_id "
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED BY TARGET THEN INSERT *")""",
+    "sql with a step before": """spark.sql("WITH c AS (SELECT order_id FROM orders) MERGE INTO "
+            "order_items t USING c ON t.order_id = c.order_id WHEN MATCHED THEN DELETE")""",
+    "a field of a new column, by evolution": """target.merge(source, on).withSchemaEvolution(
+            ).whenMatchedUpdate(set={"address.city": "s.address.city"}).execute()""",
+    "sql with a step named like the target, in full": """spark.sql("WITH order_items AS (SELECT "
+            "order_id FROM orders) MERGE INTO sales.order_items t USING order_items s "
+            "ON t.order_id = s.order_id WHEN MATCHED AND t.qty = 3 THEN DELETE")""",
+    "sql, by evolution": """spark.sql("MERGE WITH SCHEMA EVOLUTION INTO order_items t USING orders s "
+            "ON t.order_id = s.order_id WHEN MATCHED THEN UPDATE SET *")""",
+}
+
+
+def merge(job, body):
+    return job(MERGE.replace("BODY", body))
+
+
+@pytest.mark.parametrize("case", MERGES)
+def test_correct_merge(job, case):
+    report = merge(job, MERGES[case])
+    assert report.findings == (), report
+    assert len(report.proven) == 1, report
+
+
+WRONG_MERGES = {
+    "condition": ("target.merge(source, 't.order_id = s.order_idd').whenMatchedDelete()",
+                  "unknown-column", "order_idd"),
+    "ambiguous condition": ("target.merge(source, 'order_id = s.order_id').whenMatchedDelete()",
+                            "ambiguous-column", "order_id"),
+    "clause condition": ("target.merge(source, on).whenMatchedDelete('s.amnt > 0')",
+                         "unknown-column", "amnt"),
+    "value": ("target.merge(source, on).whenMatchedUpdate(set={'qty': 's.qtty'})",
+              "unknown-column", "qtty"),
+    "ambiguous value": ("target.merge(source, on).whenMatchedUpdate(set={'line_no': 'line_no'})",
+                        "ambiguous-column", "line_no"),
+    "column set": ("target.merge(source, on).whenMatchedUpdate(set={'qtty': 's.extra'})",
+                   "unknown-column", "qtty"),
+    "column set in the source": (
+        "target.merge(source, on).whenMatchedUpdate(set={'s.extra': 's.extra'})",
+        "unknown-column", "extra"),
+    "field set": (
+        "DeltaTable.forName(spark, 'orders').alias('t').merge(customers.alias('s'), "
+        "'t.customer_id = s.customer_id').whenMatchedUpdate(set={'address.town': 's.country'})",
+        "unknown-column", "town"),
+    "new column set without evolution": (
+        "target.merge(source, on).whenMatchedUpdate(set={'extra': 's.extra'})",
+        "unknown-column", "extra"),
+    "new column that the source has not": (
+        "target.merge(source, on).withSchemaEvolution().whenMatchedUpdate(set={'zz': 's.extra'})",
+        "unknown-column", "zz"),
+    "column inserted": ("target.merge(source, on).whenNotMatchedInsert(values={'qtty': '1'})",
+                        "unknown-column", "qtty"),
+    "field inserted": (
+        "DeltaTable.forName(spark, 'orders').alias('t').merge(customers.alias('s'), 't.customer_id"
+        " = s.customer_id').whenNotMatchedInsert(values={'address.city': 's.country'})",
+        "not-checked", "address.city"),
+    "target in an insert": (
+        "target.merge(source, on).whenNotMatchedInsert(values={'qty': 't.qty'})",
+        "unknown-column", "t.qty"),
+    "target in the condition of an insert": (
+        "target.merge(like, on).whenNotMatchedInsertAll('t.qty > 1')", "unknown-column", "t.qty"),
+    "source when it has no row": (
+        "target.merge(source, on).whenNotMatchedBySourceUpdate(set={'qty': 's.extra'})",
+        "unknown-column", "s.extra"),
+    "source in the condition when it has no row": (
+        "target.merge(source, on).whenNotMatchedBySourceDelete('s.extra = 1')",
+        "unknown-column", "s.extra"),
+    "update all from fewer": ("target.merge(narrow, on).whenMatchedUpdateAll()",
+                              "unknown-column", "qty"),
+    "insert all from fewer": ("target.merge(narrow, on).whenNotMatchedInsertAll()",
+                              "unknown-column", "qty"),
+    "field that the new column has not": (
+        "target.merge(source, on).withSchemaEvolution().whenMatchedUpdate("
+        "set={'address.town': 's.address.city'})", "unknown-column", "town"),
+    "own column with a table in front, by evolution": (
+        "target.merge(source, on).withSchemaEvolution().whenMatchedUpdate("
+        "set={'t.extra': 's.extra'})", "unknown-column", "extra"),
+    "twice in the source": (
+        "target.merge(like.select('*', F.lit(1).alias('qty')), on).whenMatchedUpdateAll()",
+        "ambiguous-column", "qty"),
+    "a value that is no expression": (
+        "target.merge(source, on).whenMatchedUpdate(set={'qty': 1})", "not-checked", "qty"),
+    "nothing set": ("target.merge(source, on).whenMatchedUpdate('t.qty = 1')",
+                    "not-checked", "set"),
+    "no clause": ("target.merge(source, on)", "not-checked", "clause"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", WRONG_MERGES)
+def test_wrong_merge(job, case):
+    body, rule, text = WRONG_MERGES[case]
+    report = merge(job, f"{body}.execute()")
+    assert [f.rule for f in report.findings if f.severity == "error"] == [rule], report
+    assert text in report.findings[0].message, report
+
+
+WRONG_SQL_MERGES = {
+    "condition": ("ON t.order_id = s.nope WHEN MATCHED THEN DELETE", "unknown-column", "nope"),
+    "clause": ("ON t.order_id = s.order_id WHEN MATCHED AND s.nope = 1 THEN DELETE",
+               "unknown-column", "nope"),
+    "value": ("ON t.order_id = s.order_id WHEN MATCHED THEN UPDATE SET qty = s.nope",
+              "unknown-column", "nope"),
+    "column": ("ON t.order_id = s.order_id WHEN MATCHED THEN UPDATE SET nope = 1",
+               "unknown-column", "nope"),
+    "insert": ("ON t.order_id = s.order_id WHEN NOT MATCHED THEN INSERT (order_id, nope) "
+               "VALUES (s.order_id, 1)", "unknown-column", "nope"),
+    "star": ("ON t.order_id = s.order_id WHEN MATCHED THEN UPDATE SET *",
+             "unknown-column", "line_no"),
+    "too few values": ("ON t.order_id = s.order_id WHEN NOT MATCHED THEN INSERT (order_id, qty) "
+                       "VALUES (s.order_id)", "not-checked", "2 columns"),
+    "join": ("ON t.order_id = s.customer_id WHEN MATCHED THEN DELETE",
+             "undeclared-join", "orders.customer_id"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", WRONG_SQL_MERGES)
+def test_wrong_merge_in_sql(job, case):
+    text, rule, named = WRONG_SQL_MERGES[case]
+    report = merge(job, f'spark.sql("MERGE INTO order_items t USING orders s {text}")')
+    assert rules(report) == [rule], report
+    assert named in report.findings[0].message, report
+
+
+def test_a_step_named_like_the_target_of_a_merge(job):
+    report = merge(
+        job,
+        """spark.sql("WITH order_items AS (SELECT order_id FROM orders) MERGE INTO order_items t "
+            "USING order_items s ON t.order_id = s.order_id WHEN MATCHED THEN DELETE")""",
+    )
+    assert rules(report) == ["not-checked"], report
+    assert "WITH" in report.findings[0].message
+
+
+def test_a_join_in_a_step_before_a_merge_is_seen_once(job):
+    report = merge(
+        job,
+        """spark.sql("WITH c AS (SELECT o.order_id FROM orders o JOIN customers USING (customer_id)) "
+            "MERGE INTO order_items t USING c ON t.order_id = c.order_id "
+            "WHEN MATCHED THEN DELETE")""",
+    )
+    assert report.findings == (), report
+    assert len(report.proven) == 2, report
+
+
+def test_the_condition_of_a_merge_is_a_join(job, tmp_path):
+    body = """(target.merge(source, "t.line_no = s.customer_id")
+            .whenMatchedDelete()
+            .execute())"""
+    report = merge(job, body)
+    assert rules(report) == ["undeclared-join"], report
+    [finding] = report.findings
+    assert finding.about == "order_items.line_no = orders.customer_id"
+    assert finding.line == line_of(tmp_path, "target.merge(")
+
+
+def test_a_finding_in_a_merge_names_the_line_of_its_clause(job, tmp_path):
+    body = """(target.merge(source, on)
+            .whenMatchedDelete("s.amount is null")
+            .whenMatchedUpdate(set={"qty": "s.nope"})
+            .execute())"""
+    [finding] = merge(job, body).findings
+    assert finding.line == line_of(tmp_path, "s.nope")
+
+
+@pytest.mark.parametrize("last", ["return None", "return orders"])
+def test_a_merge_that_is_never_executed(job, tmp_path, last):
+    body = f"target.merge(source, on).whenMatchedDelete()\n        {last}"
+    report = merge(job, body)
+    assert rules(report) == ["not-checked"], report
+    [finding] = report.findings
+    assert "execute()" in finding.message
+    assert finding.line == line_of(tmp_path, "target.merge(")
+
+
+def test_a_merge_into_a_table_the_job_wrote(job):
+    body = """orders.select("order_id", "amount").write.saveAsTable("made")
+        made = DeltaTable.forName(spark, "made").alias("t")
+        made.merge(source, on).whenMatchedUpdate(set={"COLUMN": "s.amount"}).execute()"""
+    allow = {"undeclared-join": "one row per order on both sides"}
+    source = MERGE.replace("BODY", body)
+    assert job(source.replace("COLUMN", "amount"), allow=allow).ok
+    report = job(source.replace("COLUMN", "customer_id"), allow=allow)
+    assert "unknown-column" in rules(report), report
 
 
 def test_how_parameters_are_bound(job):
@@ -711,8 +974,8 @@ NOT_CHECKED = {
     "java, though caught": (
         "def f(orders: DataFrame, spark):\n    try:\n        spark._jvm.x()\n"
         "    except Exception:\n        pass\n    return orders\n", {}, "readers"),
-    "sql merge": ("def f(spark: SparkSession):\n    spark.sql('MERGE INTO orders o USING orders p "
-                  "ON o.order_id = p.order_id WHEN MATCHED THEN DELETE')\n", {}, "MERGE"),
+    "sql update": ("def f(spark: SparkSession):\n    spark.sql('UPDATE orders SET amount = 0')\n",
+                   {}, "UPDATE"),
     "bad sql": ("def f(spark: SparkSession):\n    spark.sql('SELEC FROM (')\n", {}, "SQL"),
     "recursive sql": ("def f(spark: SparkSession):\n    spark.sql('WITH RECURSIVE t AS (SELECT 1 AS n "
                       "UNION ALL SELECT n + 1 FROM t) SELECT n FROM t')\n", {}, "recursive"),
