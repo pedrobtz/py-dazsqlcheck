@@ -776,7 +776,7 @@ The plan IR (§6.6) keeps the third and fourth routes open.
   is never executed does nothing, and is `not-checked`. After an evolution the
   target is still read with its columns in the contract. Not checked: the types
   of what is written (Stage 5), and whether several source rows meet one row of
-  the target, which Delta refuses when it runs (Stage 3). `DeltaTable.update`
+  the target, which Delta refuses when it runs (Stage 4). `DeltaTable.update`
   and `.delete`, SQL `UPDATE` and `DELETE`, and `df.mergeInto` are
   `not-checked`.
 - **Actions.** `count`, `collect`, `toPandas`, `first`, `isEmpty` need
@@ -810,6 +810,7 @@ would. What SQLFrame 4.13.5 does otherwise than Spark, and the layer corrects:
   a number, not for a column;
 - `o.*` quotes a name with a space twice, and a filter cannot use a column that
   the `select` before it dropped;
+- one Column object used twice after a join fails;
 - an alias fails on a query with a `WITH`, and the `d` of `d.x` is dropped if a
   step of the query is called `d`, so x could come from another input.
 
@@ -839,6 +840,11 @@ only names. A lowering pass builds it from the qualified SQLGlot
 expression. The IR keeps the rules and their tests independent of
 SQLFrame and SQLGlot versions, and lets a Spark front end be added.
 
+Changed on 2026-12-30, in Stage 3: there is no tree. Each step is read once, so
+a rule is a function from what is known of its inputs to what is known of its
+result (`keys.py`), and reading a step calls them in order (`plan.py`). The
+rules still know nothing of SQL.
+
 ## 7. Key propagation
 
 ### 7.1 What is tracked
@@ -864,6 +870,16 @@ CockroachDB's join multiplicity (§2.4).
 
 A rule that cannot be applied yields no key and "unknown", never a
 guess.
+
+Built in Stage 3 (2026-12-30), with these differences. The two flags per
+instance wait for Stage 4, which is the first to read them. `row_number()`
+gives a strict key, the partition and the number, so a filter on `= 1` needs no
+rule of its own. In a left join to a unique left side the right keys do
+survive, lax: rows without a partner are NULL there. `intersectAll` and
+`exceptAll` keep the first input's keys, being some of its rows. `UNION`
+without `ALL` has all its columns as a key. An equality counts if both columns
+have one type, are both integers, or are one column of the contract; so does
+one with a constant of the column's type.
 
 - **Scan.** Declared keys; NOT NULL from `required`. A new instance
   with neither flag.
@@ -1023,8 +1039,10 @@ Errors:
   only part of a composite one. A warning until 2026-12-30: Stage 2 has to fail
   on it, and nothing unproven may pass (D13). Since 2026-12-30 a join is also
   accepted if it compares the same columns of one table and each side has one
-  row per value of them, by a GROUP BY: it repeats no row. Ranking to one row,
-  and a group joined back to its source, wait for Stage 3.
+  row per value of them, by a GROUP BY: it repeats no row. Since Stage 3, the
+  same day, one side is enough and any key will do: a group joined back to its
+  source, the first row of each, the table's own key. A join without an
+  equality is accepted if one side has at most one row.
 - `not-checked`: the function could not be bound or traced, or produced
   nothing to check. Also an error since 2026-12-30, for `check()`: a test that
   checks nothing must not pass. For candidates that the command line finds by
@@ -1288,12 +1306,13 @@ uniform random data is a weak way to use them.
 
 ### 12.2 Oracles
 
-The portfolio's standard asks for oracles, not coverage. Five:
+The portfolio's standard asks for oracles, not coverage. Six:
 
 1. **A reference interpreter.** A few hundred lines that evaluate the
    IR on lists of tuples, with bags and three-valued logic. Hypothesis
    generates a contract, data that satisfies it over a tiny domain with
-   NULL, and a random plan. Every "proven" must hold: keys have no
+   NULL, and a random plan (seeded `random` instead, 2026-12-30: it finds
+   every wrong rule, and is no dependency). Every "proven" must hold: keys have no
    duplicates, unrepeated instances appear once, undropped instances
    appear. This is CockroachDB's `func_dep_rand_test` method.
 2. **Mutants of the rules.** Each rule has a deliberately unsound
@@ -1311,6 +1330,11 @@ The portfolio's standard asks for oracles, not coverage. Five:
 5. **Standards.** Every contract in the tests validates against the
    ODCS JSON schema. `init` is tested on logs written by delta-rs and
    on hand-written Spark-style logs.
+
+6. **SQLite** (2026-12-30), for the reading of a plan into rules. Random
+   DataFrame and SQL jobs are traced, and what is claimed has to hold for the
+   rows that SQLite, which comes with Python, gives for the same SQL. It says
+   nothing about whether SQLFrame's SQL means what Spark does: that is oracle 4.
 
 A corpus of seeded faults, each a known pattern (fan trap, chasm trap,
 join on half a composite key, `<=>` on a nullable key), pins the
@@ -1403,6 +1427,7 @@ allowed. It says nothing about K1, because its author knew this package.
   used MERGE, which cannot be checked. Since joins of two groups are accepted
   (§8) it is 11 and 6, and with MERGE checked (§6.4) 12 and 6: every run
   passes. The contract had to say that `customer_summary` has customers' keys.
+  With keys followed (Stage 3) it is 13 and 5.
 - 8 of 25 joins, all correct, follow no declared relationship. Two compare a
   table's column with itself, after each side was grouped or ranked by it; two
   look up a rate by a computed day; one is a validity period; three compare
@@ -1410,7 +1435,8 @@ allowed. It says nothing about K1, because its author knew this package.
 - Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
   one follows another declared relationship, and four are hidden because
   `allow` covered every join of a function. Joins are now allowed one by one,
-  and of 27 mistakes 24 are found. With three in the MERGE it is 27 of 30.
+  and of 27 mistakes 24 are found. With three in the MERGE it is 27 of 30, and
+  with one in a ranking 28 of 31.
 - If CI lacks the library that opens tables, a module that also imported its
   write function could not be checked: 5 of 19 runs had no finding. With
   writers declared (§5.1) it is 9, against 10 with the library.

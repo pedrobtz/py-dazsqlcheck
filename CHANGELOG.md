@@ -8,6 +8,9 @@
   or a rule, for a stated reason.
 - `MERGE`, in SQL and by `DeltaTable.merge()`, is checked: its condition as a join, and the
   columns of each clause. A merge that is never executed is an error.
+- Keys are followed through a job. A join of a table with itself needs no relationship if one
+  side has one row per value of the columns compared: grouped, without duplicates, ranked to
+  the first row, or by the table's own key. Nor does a join with a single row.
 - A pytest plugin fails a test that makes a report and never looks at it.
 - `examples/retail`: 18 jobs of a made-up retailer, with their contract and tests.
 - `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries

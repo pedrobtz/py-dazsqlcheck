@@ -1,4 +1,5 @@
-"""Read a query plan: where each column comes from, and what each join compares.
+"""Read a query plan: where each column comes from, what each join compares, and which columns
+identify a row.
 
 A plan is a SQLGlot query in which every step so far is a CTE. Each step is read once, when it
 is new, against the columns of the steps before it.
@@ -14,10 +15,16 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.schema import MappingSchema
 
+from dazsqlcheck import keys
+from dazsqlcheck.keys import NOTHING, Facts, Pair
 from dazsqlcheck.model import Relationship
 
 _NAMED = re.compile(r"(?:Unknown column: |Column )[`'\"]*(?P<name>[^`'\"]+?)[`'\"]*(?:$| |\.)")
 _JOIN = "dazsqlcheck_join"
+_INTEGERS = ("tinyint", "smallint", "int", "bigint")
+_TEXT = ("string", "varchar")
+_GENERATORS = ("stack", "inline", "inline_outer", "variant_explode", "variant_explode_outer")
+_REJECT_NULL = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like)
 SUBTOTALS = "dazsqlcheck_subtotals"  # marks a GROUP BY that stands for a rollup or a cube
 
 
@@ -59,13 +66,13 @@ class Output:
 
 
 class Relation(tuple[Output, ...]):
-    """The columns of a step. ``group`` names some that no two rows have in common, if known."""
+    """The columns of a step, and what is known of its rows, by the columns' names."""
 
-    group: frozenset[str]
+    facts: Facts
 
-    def __new__(cls, outputs: Iterable[Output] = (), group: Iterable[str] = ()) -> "Relation":
+    def __new__(cls, outputs: Iterable[Output] = (), facts: Facts = NOTHING) -> "Relation":
         made = super().__new__(cls, outputs)
-        made.group = frozenset(group)
+        made.facts = facts
         return made
 
 
@@ -84,9 +91,10 @@ class Join:
 
     equalities: tuple[Equality, ...]
     has_condition: bool
-    # The columns of which each side has one row per value, if they are the same columns of one
-    # table. Such a join repeats no row.
-    per_group: tuple[Origin, ...] = ()
+    # Columns that the join sets equal to themselves, if one side has one row per value of them.
+    # Such a join repeats no row of the other side.
+    one_per: tuple[Origin, ...] = ()
+    single: bool = False  # one side has at most one row
 
 
 class Plans:
@@ -137,7 +145,7 @@ class Plans:
                 names = {o.name: new.name for o, new in zip(relation, renamed, strict=True)}
                 relation = Relation(
                     (replace(output, name=names[output.name]) for output in relation),
-                    (names[name] for name in relation.group),
+                    keys.select(relation.facts, {names[name]: name for name in names}),
                 )
             known[step.alias] = relation
         return known
@@ -158,9 +166,8 @@ class Plans:
         body = _qualify(body, used)
         scopes = traverse_scope(body)
         for scope in scopes:
-            for join in scope.expression.args.get("joins") or []:
-                if record and join.meta.get(_JOIN, 0) > 0:
-                    self._see(join, scope, used)
+            if record and scope.expression.args.get("joins"):
+                _rows(scope, used, self._see)
         for scope in scopes:
             for field in scope.find_all(exp.Dot, exp.Bracket):
                 known_type = _type_of(field, scope, used)
@@ -175,45 +182,61 @@ class Plans:
         self._joins += 1
         return self._joins
 
-    def _see(self, join: exp.Join, scope: Scope, known: Mapping[str, Relation]) -> None:
-        if not isinstance(join.this, exp.Table | exp.Subquery):
-            return  # LATERAL and UNNEST read the row beside them
+    def _see(self, joined: "_Joined") -> None:
+        join, scope, known = joined.join, joined.scope, joined.known
+        if join.meta.get(_JOIN, 0) < 0:
+            return
         name = join.this.alias_or_name
-        condition = join.args.get("on")
-        if condition is None and (where := scope.expression.args.get("where")):
-            condition = where.this  # FROM a, b WHERE a.x = b.x
-        found, pairs = [], []
-        for part in _all_of(condition):
-            if not isinstance(part, exp.EQ | exp.NullSafeEQ):
-                continue
-            sides = part.this.unnest(), part.expression.unnest()
-            if sum(name in _inputs(side) for side in sides) != 1:
-                continue
-            if name in _inputs(sides[0]):
-                sides = sides[1], sides[0]
-            if not (_inputs(sides[0]) - {name}):
-                continue  # compared with a constant
+        found = []
+        for _, sides in _equalities(joined.parts, name):
             left, right = (_origin(side, scope, known) for side in sides)
             found.append(Equality(left, right, (_name(sides[0]), _name(sides[1]))))
-            if left and right and str(left) == str(right):
-                pairs.append((*sides, left))
-        self._on_join(Join(tuple(found), condition is not None, _per_group(pairs, scope, known)))
+        single = any(facts.unique([]) for facts in (joined.left, joined.right))
+        self._on_join(Join(tuple(found), bool(joined.parts), _one_per(joined), single))
 
 
-def _per_group(
-    pairs: list[tuple[exp.Expression, exp.Expression, Origin]],
-    scope: Scope,
-    known: Mapping[str, Relation],
-) -> tuple[Origin, ...]:
-    """The columns by which both sides are grouped, if the pairs compare all of them."""
-    for side in (0, 1):
-        inputs = {pair[side].table for pair in pairs}
-        if len(inputs) != 1:
-            return ()
-        group = _source(inputs.pop(), scope, known).group
-        if not group or not group <= {pair[side].name for pair in pairs}:
-            return ()
-    return tuple(origin for *_, origin in pairs)
+@dataclass(frozen=True)
+class _Joined:
+    """A join, with what is known of the rows on each side of it."""
+
+    join: exp.Join
+    scope: Scope
+    known: Mapping[str, Relation]
+    parts: list[exp.Expression]  # the conditions that all have to hold
+    pairs: list[Pair]
+    left: Facts
+    right: Facts
+
+
+def _equalities(
+    parts: Iterable[exp.Expression], name: str
+) -> Iterator[tuple[exp.Expression, tuple[exp.Expression, exp.Expression]]]:
+    """The conditions that set something of an earlier input equal to something of this one."""
+    for part in parts:
+        if not isinstance(part, exp.EQ | exp.NullSafeEQ):
+            continue
+        sides = part.this.unnest(), part.expression.unnest()
+        if sum(name in _inputs(side) for side in sides) != 1:
+            continue
+        if name in _inputs(sides[0]):
+            sides = sides[1], sides[0]
+        if _inputs(sides[0]) - {name}:  # or it is compared with a constant
+            yield part, sides
+
+
+def _one_per(joined: _Joined) -> tuple[Origin, ...]:
+    """The columns of which one side has one row per value, compared with themselves."""
+    same = []
+    for pair in joined.pairs:
+        a, b = (_origin(exp.column(c[1], table=c[0]), joined.scope, joined.known)
+                for c in (pair.left, pair.right))  # fmt: skip
+        if a and b and str(a) == str(b):
+            same.append((pair, a))
+    if keys.meets_one(joined.left, {p.left: p.nulls for p, _ in same}) or keys.meets_one(
+        joined.right, {p.right: p.nulls for p, _ in same}
+    ):
+        return tuple(origin for _, origin in same)
+    return ()
 
 
 def declared(join: Join, relationships: Iterable[Relationship]) -> Relationship | None:
@@ -275,7 +298,7 @@ def _parsed(kind: str | None) -> exp.DataType:
 def _outputs(scope: Scope, known: Mapping[str, Relation]) -> Relation:
     if scope.set_operation_scopes:
         left, right = (_outputs(side, known) for side in scope.set_operation_scopes)
-        return Relation(_either(a, b) for a, b in zip(left, right, strict=False))
+        return _set_operation(scope.expression, left, right)
     result = []
     for column in scope.expression.selects:
         value = column.unalias()
@@ -286,28 +309,208 @@ def _outputs(scope: Scope, known: Mapping[str, Relation]) -> Relation:
         else:
             found = _output(value, scope, known)
             result.append(Output(column.alias_or_name, found.origin, found.type))
-    return Relation(result, _group(scope, known))
+    return Relation(result, _selected(scope, known))
 
 
-def _group(scope: Scope, known: Mapping[str, Relation]) -> set[str]:
-    """Output columns that no two rows have in common, by a GROUP BY here or before."""
-    query = scope.expression
-    if not isinstance(query, exp.Select) or any(
-        query.args.get(part) for part in ("joins", "laterals", "pivots")
-    ):
-        return set()
-    if any(column.find(exp.UDTF, exp.Anonymous) for column in query.selects):
-        return set()  # may give several rows for one
-    names = {column.unalias(): column.alias_or_name for column in reversed(query.selects)}
-    group = query.args.get("group")
-    if group is None:
-        [name] = scope.selected_sources or [""]
-        wanted = [exp.column(column, table=name) for column in _source(name, scope, known).group]
-    elif group.meta.get(SUBTOTALS) or any(v for k, v in group.args.items() if k != "expressions"):
-        return set()
+def _set_operation(query: exp.Expression, left: Relation, right: Relation) -> Relation:
+    if isinstance(query, exp.Except | exp.Intersect) and all(map(_alike, left, right)):
+        result = left  # some of its rows
     else:
-        wanted = group.expressions
-    return {names[value] for value in wanted} if all(v in names for v in wanted) else set()
+        result = Relation(_either(a, b) for a, b in zip(left, right, strict=False))
+    names = [output.name for output in result]
+    if query.args.get("distinct") and len(set(names)) == len(names):
+        return Relation(result, keys.distinct(result.facts, names))
+    return result
+
+
+# What is known of the rows. Here a column is a pair of its input and its name, and any other
+# expression stands for itself.
+
+
+def _selected(scope: Scope, known: Mapping[str, Relation]) -> Facts:
+    """What is known of the rows that a SELECT gives, by the names of its columns."""
+    query = scope.expression
+    if not isinstance(query, exp.Select):
+        return NOTHING
+    facts = _rows(scope, known)
+    if where := query.args.get("where"):
+        facts = keys.where(facts, **_conditions(_all_of(where.this), scope, known))
+    group = query.args.get("group")
+    if group is not None:
+        if group.meta.get(SUBTOTALS) or any(v for k, v in group.args.items() if k != "expressions"):
+            return NOTHING
+        values = [_value(column) for column in group.expressions]
+        # A value that is not the same each time it is asked for groups by something unknown.
+        facts = keys.group(facts, values) if None not in values else NOTHING
+    elif query.args.get("having") or any(_aggregates(column) for column in query.selects):
+        facts = keys.group(facts, [])
+    if having := query.args.get("having"):
+        facts = keys.where(facts, **_conditions(_all_of(having.this), scope, known))
+    if any(_generates(column) for column in query.selects):
+        facts = keys.repeated(facts)
+    for window in query.find_all(exp.Window):
+        by = [_value(column) for column in window.args.get("partition_by") or []]
+        if _numbers(window) and None not in by:
+            facts = keys.number(facts, by, window)
+    if qualify := query.args.get("qualify"):
+        facts = keys.where(facts, **_conditions(_all_of(qualify.this), scope, known))
+    names = [column.alias_or_name for column in query.selects]
+    single = {
+        n: c.unalias() for n, c in zip(names, query.selects, strict=True) if names.count(n) == 1
+    }
+    facts = keys.select(
+        facts,
+        {name: _value(value) for name, value in single.items()},
+        [name for name, value in single.items() if _constant(value)],
+    )
+    if distinct := query.args.get("distinct"):
+        if distinct.args.get("on") or len(single) != len(names) or "*" in names:
+            return facts if not distinct.args.get("on") else NOTHING
+        facts = keys.distinct(facts, names)
+    limit = query.args.get("limit")
+    if isinstance(limit, exp.Limit) and limit.expression.name == "1":
+        facts = keys.first(facts)
+    return facts
+
+
+def _rows(
+    scope: Scope,
+    known: Mapping[str, Relation],
+    see: Callable[[_Joined], None] = lambda joined: None,
+) -> Facts:
+    """What is known of the rows that FROM and the joins give. ``see`` is told of each join."""
+    query = scope.expression
+    start = query.args.get("from_")
+    if start is None:
+        return NOTHING
+    facts = _input(start.this.alias_or_name, scope, known)
+    for join in query.args.get("joins") or []:
+        if not isinstance(join.this, exp.Table | exp.Subquery):
+            facts = keys.repeated(facts)  # LATERAL and UNNEST read the row beside them
+            continue
+        name, condition = join.this.alias_or_name, join.args.get("on")
+        kind = next(
+            (k for k in ("semi", "anti", "left", "right", "full")
+             if k in (join.kind.lower(), join.side.lower())), "inner")  # fmt: skip
+        if condition is None and kind == "inner" and (where := query.args.get("where")):
+            condition = where.this  # FROM a, b WHERE a.x = b.x
+        parts = list(_all_of(condition))
+        right = _input(name, scope, known)
+        # A condition on one side alone leaves out rows of that side before they are joined,
+        # unless the join keeps them.
+        if kind in ("inner", "left", "semi", "anti"):
+            alone = [part for part in parts if _inputs(part) == {name}]
+            right = keys.where(right, **_conditions(alone, scope, known))
+        if kind in ("inner", "right", "semi"):
+            alone = [part for part in parts if name not in _inputs(part)]
+            facts = keys.where(facts, **_conditions(alone, scope, known))
+        pairs = []
+        for part, sides in _equalities(parts, name):
+            if all(isinstance(side, exp.Column) for side in sides) and _alike(
+                *(_output(side, scope, known) for side in sides)
+            ):
+                pairs.append(Pair(*map(_value, sides), isinstance(part, exp.NullSafeEQ)))
+        see(_Joined(join, scope, known, parts, pairs, facts, right))
+        facts = keys.join(kind, facts, right, pairs) if not join.method else NOTHING
+    return keys.repeated(facts) if query.args.get("laterals") else facts
+
+
+def _input(name: str, scope: Scope, known: Mapping[str, Relation]) -> Facts:
+    relation = _source(name, scope, known)
+    return keys.select(relation.facts, {(name, output.name): output.name for output in relation})
+
+
+def _value(value: exp.Expression) -> object:
+    """What a value is called in the facts. None if it may differ each time."""
+    value = value.unnest()
+    if isinstance(value, exp.Column):
+        return value.table, value.name
+    if _numbers(value):
+        return value
+    return None if value.find(exp.Anonymous, exp.Rand, exp.Randn, exp.Uuid) else value
+
+
+def _conditions(
+    parts: Iterable[exp.Expression], scope: Scope, known: Mapping[str, Relation]
+) -> dict[str, list[object]]:
+    """What conditions that all hold say about columns."""
+    constant, equal, required = [], [], []
+    for part in parts:
+        opposite = isinstance(part, exp.Not)
+        inner = part.this.unnest() if opposite else part
+        if isinstance(inner, exp.Column):  # WHERE is_current
+            constant.append(_value(inner))
+        elif opposite and isinstance(inner, exp.Is) and isinstance(inner.expression, exp.Null):
+            required.append(_value(inner.this))
+        elif not opposite and isinstance(part, _REJECT_NULL):
+            sides = part.this.unnest(), part.expression.unnest()
+            named = [side for side in sides if isinstance(side, exp.Column | exp.Window)]
+            required += [_value(side) for side in named]
+            if isinstance(part, exp.EQ) and len(named) == 2:
+                if _alike(*(_output(side, scope, known) for side in sides)):
+                    equal.append(tuple(_value(side) for side in sides))
+            elif isinstance(part, exp.EQ) and named:
+                other = sides[1] if sides[0] is named[0] else sides[0]
+                if _means_one(_output(named[0], scope, known).type, _constant(other)):
+                    constant.append(_value(named[0]))
+    return {
+        "constant": [c for c in constant if c is not None],
+        "equal": equal,
+        "required": [c for c in required if c is not None],
+    }
+
+
+def _constant(value: exp.Expression) -> str | None:
+    """The type of a value that is written out and is not NULL."""
+    value = value.unnest()
+    if isinstance(value, exp.Boolean):
+        return "boolean"
+    if isinstance(value, exp.Literal):
+        return "string" if value.is_string else "int" if value.this.isdigit() else "double"
+    return None
+
+
+def _means_one(kind: str | None, constant: str | None) -> bool:
+    """Whether one value of a type equals the constant. As text, both '1' and '01' equal 1."""
+    if kind is None or constant is None:
+        return False
+    if constant == "int":
+        return kind in _INTEGERS or kind.startswith("decimal")
+    return kind == constant or (constant == "string" and kind in (*_TEXT, "date", "timestamp"))
+
+
+def _alike(left: Output, right: Output) -> bool:
+    """Whether equal means the same for two columns: Spark compares text with a number too."""
+    if left.origin and right.origin and str(left.origin) == str(right.origin):
+        return True
+    a, b = left.type, right.type
+    if a is None or b is None:
+        return False
+    return a == b or (a in _INTEGERS and b in _INTEGERS)
+
+
+def _numbers(value: exp.Expression) -> bool:
+    """Whether a value is ``row_number() over (...)``, which SQLFrame writes as an unknown name."""
+    if not isinstance(value, exp.Window):
+        return False
+    call = value.this
+    return isinstance(call, exp.RowNumber) or (
+        isinstance(call, exp.Anonymous) and call.name.lower() == "row_number"
+    )
+
+
+def _aggregates(column: exp.Expression) -> bool:
+    return any(
+        call.find_ancestor(exp.Window, exp.Query) in (None, column.find_ancestor(exp.Query))
+        for call in column.find_all(exp.AggFunc)
+    )
+
+
+def _generates(column: exp.Expression) -> bool:
+    """Whether a column may give several rows for one."""
+    return column.find(exp.UDTF) is not None or any(
+        call.name.lower() in _GENERATORS for call in column.find_all(exp.Anonymous)
+    )
 
 
 def _source(name: str, scope: Scope, known: Mapping[str, Relation]) -> Relation:
@@ -335,6 +538,8 @@ def _output(value: exp.Expression, scope: Scope, known: Mapping[str, Relation]) 
     """What is known of a value: something for a bare column, nothing for anything else."""
     if isinstance(value, exp.Anonymous) and value.name.lower() == "from_json":
         return Output("", None, _json_type(value))
+    if _numbers(value):
+        return Output("", None, "int")
     if not isinstance(value, exp.Column) or value.name == "*":
         return Output("")
     found = [output for output in _source(value.table, scope, known) if output.name == value.name]
