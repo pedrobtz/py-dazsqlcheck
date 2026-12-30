@@ -8,7 +8,8 @@
 - A pytest plugin fails a test that makes a report and never looks at it.
 - `examples/retail`: 18 jobs of a made-up retailer, with their contract and tests.
 - `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries
-  that return a stored table, by its name or its location.
+  that return a stored table, by its name or its location, and `[tool.dazsqlcheck.writers]`
+  those that write one.
 - Contracts know a table by its physical name, its `aliases` and its Databricks name too.
   Two tables with one name are refused.
 - `dazsqlcheck init` and `init_contract()` copy the schemas of Delta tables into an ODCS

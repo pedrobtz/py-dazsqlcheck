@@ -29,7 +29,7 @@ def trace(request: Request) -> Result:
     result = Result(recorder.findings, [], recorder.proven)
     try:
         session = layer.install(recorder)
-        readers.install(request.readers, recorder, session)
+        readers.install(request.readers, request.writers, recorder, session)
         function = _function(request)
         arguments = _bind(function, request, recorder, session, result.bindings)
         if arguments is not None:
@@ -83,14 +83,14 @@ def _bind(
         if name in values or parameter.kind in (parameter.VAR_KEYWORD, parameter.VAR_POSITIONAL):
             continue
         kinds, tag = _annotation(parameter.annotation, function)
-        by_name = DataFrame in kinds and name in recorder.stored
+        by_name = any(kind is DataFrame for kind in kinds) and name in recorder.stored
         if name in request.bindings:
             table, how = request.bindings[name], "test"
         elif tag:
             table, how = tag, "annotation"
         elif by_name:
             table, how = name, "name"
-        elif Session in kinds or (name == "spark" and not kinds):
+        elif any(kind is Session for kind in kinds) or (name == "spark" and not kinds):
             arguments[name] = session
             continue
         elif parameter.default is not parameter.empty:
@@ -152,7 +152,7 @@ def _explain(error: BaseException, recorder: Recorder) -> None:
                 recorder.findings.append(finding)
             return
         cause = cause.__cause__ or cause.__context__
-    message = readers.explain(error) or f"it stopped with {type(error).__name__}: {error}"
+    message = f"it stopped with {type(error).__name__}: {error}"
     file, line = None, None
     for frame in traceback.extract_tb(error.__traceback__):
         library = frame.filename.startswith(("<", *layer._LIBRARIES))
