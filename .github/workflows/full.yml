@@ -1,0 +1,75 @@
+name: Full
+
+# Every system and Python that the package claims to support, the lowest and the newest
+# dependencies, and the built wheel. On a pull request only with the label full-ci.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 5 * * 2"
+  workflow_dispatch:
+
+concurrency:
+  # Another label on the pull request starts a run that does nothing. It gets a group of
+  # its own, so that it does not cancel the one that tests.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{
+    github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.run_id
+    || 'tests' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_DOWNLOADS: automatic
+
+jobs:
+  wanted:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'full-ci') ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+
+  # Few macOS runners are free at a time, for all repositories together, so one job runs
+  # both Pythons there.
+  tests:
+    needs: wanted
+    uses: pedrobtz/py-actions/.github/workflows/tests.yml@v1
+    with:
+      lint: false # `wanted` did that
+      linux: '["3.11", "3.12", "3.13", "3.14"]'
+      windows: '["3.11", "3.12", "3.13", "3.14"]'
+      macos: '["3.11 3.14"]'
+      lowest: "3.11"
+      newest: "3.14"
+
+  wheel:
+    needs: wanted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv build
+      - run: uvx twine==7.0.0 check --strict dist/*
+      - name: Install the wheel outside the source tree and run it
+        run: |
+          uv venv "$RUNNER_TEMP/smoke"
+          uv pip install --python "$RUNNER_TEMP/smoke" dist/*.whl
+          cd "$RUNNER_TEMP"
+          smoke/bin/dazsqlcheck --version

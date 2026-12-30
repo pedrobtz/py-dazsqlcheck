@@ -1,0 +1,50 @@
+# dazsqlcheck
+
+Checks the queries PySpark functions build against tables, keys and
+relationships declared in an ODCS file, without Spark, a JVM or access to the
+data. Repository `py-dazsqlcheck`; distribution, import and command name
+`dazsqlcheck`.
+
+## Where things are decided
+
+- `.agents/design.md` is the single source of truth for what the package is and
+  why. It outranks this file. A decision changes the design, with a dated
+  one-line reason.
+- `.agents/roadmap.md` owns the order of work, exit criteria and CI policy.
+  Each stage is one pull request, which also updates the stage table.
+
+## Commands
+
+```sh
+uv sync                  # install, including the dev group
+uv run pytest            # tests
+uv run ruff check .      # lint
+uv run ruff format .     # format
+uv build --clear         # sdist and wheel into dist/
+```
+
+## CI
+
+`ci.yml` (quick) and `full.yml` call `tests.yml@v1` of
+[`py-actions`](https://github.com/pedrobtz/py-actions). Pull requests run quick;
+the label `full-ci` adds full. A change to how tests run on every project
+belongs in `py-actions`, not here.
+
+## Rules
+
+- Production code never imports this package in 0.1.0 (design D10).
+- Nothing in the checks may need Java, Spark or the network (D31, D33).
+- What cannot be proven is reported as unknown, never as a pass (D13).
+- A dependency is added by the stage that first uses it.
+- Tests build their own Delta tables under `tmp_path`; no data files are
+  committed. Never put real storage accounts, table names or code from a
+  user's project in this public repository.
+- A test must have been seen to fail: break what it guards once.
+- User-visible changes get a line under `## Unreleased` in `CHANGELOG.md`.
+
+## Definition of done
+
+Tests and `ruff check` / `ruff format --check` pass locally, and the pull
+request's checks are green. Merge with a merge commit, and only when told to.
+
+Nothing publishes to PyPI yet. The release workflow comes with 0.1.0.

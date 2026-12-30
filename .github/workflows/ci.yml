@@ -1,0 +1,21 @@
+name: CI
+
+# Quick: lint, and pytest on Ubuntu with the oldest and newest supported Python.
+# full.yml has the rest of the matrix.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: pedrobtz/py-actions/.github/workflows/tests.yml@v1
+    with:
+      linux: '["3.11", "3.14"]'

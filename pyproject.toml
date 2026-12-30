@@ -1,0 +1,60 @@
+[project]
+name = "dazsqlcheck"
+version = "0.1.0.dev0"
+description = "Check the queries your PySpark functions build, without Spark or access to the data."
+readme = "README.md"
+authors = [{ name = "pedrobtz" }]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+# Added by the stage that first uses them: see .agents/roadmap.md.
+dependencies = []
+keywords = ["data-contract", "delta-lake", "odcs", "pyspark", "sql", "testing"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+
+[project.scripts]
+dazsqlcheck = "dazsqlcheck.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/pedrobtz/py-dazsqlcheck"
+Issues = "https://github.com/pedrobtz/py-dazsqlcheck/issues"
+Changelog = "https://github.com/pedrobtz/py-dazsqlcheck/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+exclude = [".agents", ".github", "CLAUDE.md", "tests", "uv.lock", ".python-version"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]  # line length is the formatter's job
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]
+filterwarnings = ["error"]
