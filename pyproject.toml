@@ -8,7 +8,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # Added by the stage that first uses them: see .agents/roadmap.md.
-dependencies = ["ruamel.yaml>=0.18.6"]
+dependencies = [
+    "ruamel.yaml>=0.18.6",
+    "sqlframe>=4.13.4,<5",
+]
 keywords = ["data-contract", "delta-lake", "odcs", "pyspark", "sql", "testing"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -32,6 +35,9 @@ init = ["deltalake>=1.7.0"]
 [project.scripts]
 dazsqlcheck = "dazsqlcheck.cli:main"
 
+[project.entry-points.pytest11]
+dazsqlcheck = "dazsqlcheck.pytest_plugin"
+
 [project.urls]
 Homepage = "https://github.com/pedrobtz/py-dazsqlcheck"
 Issues = "https://github.com/pedrobtz/py-dazsqlcheck/issues"
@@ -48,6 +54,7 @@ exclude = [".agents", ".github", "CLAUDE.md", "tests", "uv.lock", ".python-versi
 dev = [
     "dazsqlcheck[init]",
     "jsonschema>=4.23",
+    "pyspark-client>=4.0",
     "pytest>=8.0",
     "ruff>=0.6",
 ]

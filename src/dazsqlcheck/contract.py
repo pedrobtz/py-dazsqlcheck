@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from dazsqlcheck.errors import ContractError
-from dazsqlcheck.model import Column, Key, Relationship, Table
+from dazsqlcheck.model import Column, Key, Relationship, Table, find_location, find_table
 from dazsqlcheck.types import family, normalise
 from dazsqlcheck.yamlfile import YamlText
 
@@ -54,6 +54,14 @@ class Contract:
     def relationships(self) -> tuple[Relationship, ...]:
         """The declared relationships."""
         return self._relationships
+
+    def find_table(self, name: str) -> Table | None:
+        """Find a table by its name, its physical name, an alias or a Databricks name."""
+        return find_table(self._tables.values(), name)
+
+    def find_location(self, path: str) -> Table | None:
+        """Find the table stored at a path."""
+        return find_location(self._tables.values(), path)
 
     def set_key(self, table: str, *columns: str) -> None:
         """Declare the primary key of a table, in place of the one it had."""
@@ -261,17 +269,17 @@ def _read(data: Any) -> tuple[dict[str, Table], tuple[Relationship, ...]]:
     if not version.startswith("v3."):
         raise ContractError(f"ODCS version {version or 'missing'}: only v3 is supported")
     entries = _dicts(data.get("schema"), "schema")
-    servers = [
-        server["location"]
-        for server in _dicts(data.get("servers"), "servers")
-        if isinstance(server.get("location"), str)
-    ]
+    servers = _dicts(data.get("servers"), "servers")
     tables: dict[str, Table] = {}
+    owners: dict[str, str] = {}
     for entry in entries:
         table = _read_table(entry, servers)
         if table.name in tables:
             raise ContractError(f"two tables are named {table.name}")
         tables[table.name] = table
+        for name in (table.name, *table.aliases):
+            if (owner := owners.setdefault(name.lower(), table.name)) != table.name:
+                raise ContractError(f"{owner} and {table.name} are both known as {name}")
     return tables, tuple(_read_relationships(entries, tables))
 
 
@@ -290,7 +298,7 @@ def _name_of(entry: dict[str, Any], where: str) -> str:
     return name
 
 
-def _read_table(entry: dict[str, Any], servers: list[str]) -> Table:
+def _read_table(entry: dict[str, Any], servers: list[dict[str, Any]]) -> Table:
     name = _name_of(entry, "schema")
     columns: list[Column] = []
     primary: list[tuple[int, str]] = []
@@ -324,15 +332,42 @@ def _read_table(entry: dict[str, Any], servers: list[str]) -> Table:
     unique: dict[frozenset[str], Key] = {}
     for key in keys:
         unique.setdefault(frozenset(key.columns), key)
-    own = [
-        item["value"]
-        for item in _dicts(entry.get("customProperties"), f"{name}.customProperties")
-        if item.get("property") == "location" and item.get("value")
-    ]
-    locations = [path for value in own for path in ([value] if isinstance(value, str) else value)]
+    locations = _custom(entry, "location")
     if not locations:
-        locations = [server.replace("{model}", name) for server in servers if "{model}" in server]
-    return Table(name, tuple(columns), tuple(unique.values()), tuple(locations))
+        paths = [server.get("location") for server in servers]
+        locations = [p.replace("{model}", name) for p in paths if "{model}" in str(p)]
+    return Table(
+        name,
+        tuple(columns),
+        tuple(unique.values()),
+        tuple(locations),
+        tuple(_aliases(entry, servers)),
+    )
+
+
+def _custom(entry: dict[str, Any], key: str) -> list[str]:
+    """The values of a custom property that holds one text or a list of them."""
+    values = [
+        item["value"]
+        for item in _dicts(entry.get("customProperties"), f"{entry['name']}.customProperties")
+        if item.get("property") == key and item.get("value")
+    ]
+    return [str(v) for value in values for v in (value if isinstance(value, list) else [value])]
+
+
+def _aliases(entry: dict[str, Any], servers: list[dict[str, Any]]) -> list[str]:
+    """Every other name the table is read by."""
+    physical = entry.get("physicalName")
+    names = [physical] if isinstance(physical, str) and physical != entry["name"] else []
+    names += _custom(entry, "aliases")
+    base = physical if isinstance(physical, str) else entry["name"]
+    for server in servers:
+        if server.get("type") == "databricks" and server.get("schema"):
+            short = f"{server['schema']}.{base}"
+            names.append(short)
+            if server.get("catalog"):
+                names.append(f"{server['catalog']}.{short}")
+    return list(dict.fromkeys(names))
 
 
 def _no_duplicates(entry: dict[str, Any], where: str) -> list[dict[str, Any]]:

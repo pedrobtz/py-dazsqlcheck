@@ -1,0 +1,1245 @@
+"""PySpark without Spark: SQLFrame, made strict and bound to the tables of a contract.
+
+This changes SQLFrame's classes in place and replaces the `pyspark` modules, so it runs only
+in the process that traces one function. SQLFrame turns a misspelled attribute into a column
+and picks a side for an ambiguous one. Here each of those is a finding.
+"""
+
+import difflib
+import importlib
+import re
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType
+from typing import Any, NoReturn
+
+import sqlframe
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.tokens import Tokenizer
+
+from dazsqlcheck.model import Relationship, Table, find_location, find_table
+from dazsqlcheck.plan import (
+    Join,
+    Origin,
+    Output,
+    Plans,
+    Relation,
+    Unreadable,
+    Unresolved,
+    declared,
+)
+from dazsqlcheck.report import ERROR, WARNING, Finding
+from dazsqlcheck.types import normalise
+
+sqlframe.activate("standalone")
+
+from sqlframe.base import normalize as _normalize  # noqa: E402
+from sqlframe.base import types as T  # noqa: E402
+from sqlframe.base.operations import Operation  # noqa: E402
+from sqlframe.base.util import sqlglot_to_spark  # noqa: E402
+from sqlframe.standalone import functions as F  # noqa: E402
+from sqlframe.standalone.catalog import StandaloneCatalog as Catalog  # noqa: E402
+from sqlframe.standalone.column import Column  # noqa: E402
+from sqlframe.standalone.dataframe import StandaloneDataFrame as DataFrame  # noqa: E402
+from sqlframe.standalone.group import StandaloneGroupedData as GroupedData  # noqa: E402
+from sqlframe.standalone.session import StandaloneSession as Session  # noqa: E402
+from sqlframe.standalone.udf import StandaloneUDFRegistration as UDFRegistration  # noqa: E402
+
+_SELECT = Operation.SELECT
+_LIBRARIES = tuple(
+    str(Path(module.__file__ or "").parent) for module in (sqlframe, sqlglot, sys.modules[__name__])
+)
+_MADE_UP = re.compile(r"\w+__\w*__")  # SQLFrame's names: sum__amount__
+_WORD = re.compile(r"[a-z_][a-z0-9_]*")
+
+# What PySpark's DataFrame has and this layer has not. Any other name is a column's.
+_UNSUPPORTED = frozenset(
+    [
+        "approxQuantile",
+        "colRegex",
+        "corr",
+        "cov",
+        "crosstab",
+        "describe",
+        "dropDuplicatesWithinWatermark",
+        "executionInfo",
+        "foreach",
+        "foreachPartition",
+        "freqItems",
+        "groupingSets",
+        "inputFiles",
+        "isLocal",
+        "isStreaming",
+        "mergeInto",
+        "metadataColumn",
+        "observe",
+        "offset",
+        "pandas_api",
+        "plot",
+        "rdd",
+        "registerTempTable",
+        "sameSemantics",
+        "sampleBy",
+        "scalar",
+        "semanticHash",
+        "stat",
+        "storageLevel",
+        "summary",
+        "to",
+        "toJSON",
+        "withMetadata",
+        "withWatermark",
+        "writeStream",
+        "exists",
+        "asTable",
+        "sql_ctx",
+        "lateralJoin",
+    ]
+)
+
+
+class Stop(Exception):
+    """The function did something that is a finding."""
+
+    def __init__(self, finding: Finding) -> None:
+        super().__init__(finding.message)
+        self.finding = finding
+
+
+class NoAttribute(Stop, AttributeError):
+    """The same, for an attribute, so that ``hasattr`` works."""
+
+
+class Recorder:
+    """What the traced function did."""
+
+    def __init__(self, tables: tuple[Table, ...], relationships: tuple[Relationship, ...]) -> None:
+        self.tables, self.relationships = tables, relationships
+        self.findings: list[Finding] = []
+        self.proven: list[str] = []
+        self.joins = 0
+        self.outputs = 0
+        self.plans = Plans(self._join, self._opaque_field)
+        self.views: dict[str, str] = {}  # temporary views and tables written, by name
+        self.stored: dict[str, str] = {}  # name inside the plan, by name in the contract
+        self.busy = False
+        self._place: tuple[str | None, int | None] = (None, None)
+        for number, table in enumerate(tables):
+            self.stored[table.name] = name = f"dazsqlcheck_{number}"
+            self.plans.sources[name] = tuple(
+                Output(c.name.lower(), Origin(table.name, c.name), c.type) for c in table.columns
+            )
+
+    @contextmanager
+    def step(self) -> Iterator[None]:
+        """One call by the user's code. SQLFrame's calls to itself are not steps."""
+        self.busy, self._place = True, place()
+        try:
+            yield
+        finally:
+            self.busy = False
+
+    def add(self, rule: str, severity: str, message: str) -> Finding:
+        file, line = self._place if self.busy else place()
+        finding = Finding(rule, severity, message, file, line)
+        # A loop repeats itself, and each later step holds the unknown fields of this one.
+        known = [f for f in self.findings if (f.rule, f.message) == (rule, message)]
+        if finding not in known and not (known and rule == "unknown"):
+            self.findings.append(finding)
+        return finding
+
+    def fail(self, rule: str, message: str) -> NoReturn:
+        raise Stop(self.add(rule, ERROR, message))
+
+    def unsupported(self, what: str, advice: str = "") -> NoReturn:
+        # Recorded even if the code catches it: Spark would have gone the other way.
+        message = f"{what} is not supported{advice}"
+        raise NoAttribute(self.add("not-checked", ERROR, message))
+
+    def action(self, name: str) -> None:
+        self.add(
+            "action",
+            WARNING,
+            f"{name} needs data. It got a made-up value, and only the code that ran with "
+            "that value was checked",
+        )
+
+    def read(self, query: exp.Expression, *, record: bool = True) -> Relation:
+        try:
+            return self.plans.read(query, record=record)
+        except Unresolved as error:
+            self.unresolved(error.name, error.candidates, error.ambiguous)
+        except Unreadable as error:
+            self.fail("not-checked", f"the query cannot be analysed: {error}")
+
+    def unresolved(self, name: str, candidates: Iterable[str], ambiguous: bool) -> NoReturn:
+        if ambiguous:
+            self.fail(
+                "ambiguous-column",
+                f"{name} is a column of more than one input. Say which, or join by name",
+            )
+        candidates = list(candidates)
+        if name.lower() in [c.lower() for c in candidates]:
+            self.fail("unknown-column", f"no column {name} in the DataFrame it is taken from here")
+        if "(" in name:
+            self.fail(
+                "not-checked",
+                f"no column {name}. If Spark makes up that name for an expression, give the "
+                "expression an alias",
+            )
+        self.fail("unknown-column", f"no column {name}{did_you_mean(name, candidates)}")
+
+    def _opaque_field(self, what: str) -> None:
+        self.add("unknown", WARNING, f"cannot tell whether it exists: {what}")
+
+    def _join(self, join: Join) -> None:
+        self.joins += 1
+        found = declared(join, self.relationships)
+        file, line = self._place
+        if found:
+            self.proven.append(f"join {file}:{line}  {found}, declared")
+            return
+        self.add("undeclared-join", ERROR, self._why(join))
+
+    def _why(self, join: Join) -> str:
+        if not join.equalities:
+            if join.has_condition:
+                return "the join sets no column of one side equal to a column of the other"
+            return "the join has no condition: each row meets every row"
+        pairs = [
+            " = ".join(
+                str(origin) if origin else f"{name} (computed)"
+                for origin, name in zip((e.left, e.right), e.names, strict=True)
+            )
+            for e in join.equalities
+        ]
+        message = f"no declared relationship covers {' and '.join(pairs)}"
+        if any(e.left is None or e.right is None for e in join.equalities):
+            return message
+        tables = {o.table for e in join.equalities for o in (e.left, e.right) if o}
+        near = [r for r in self.relationships if {r.table, r.to_table} == tables]
+        return message + "".join(f"\ndeclared between them: {link}" for link in near)
+
+    # Tables
+
+    def find(self, name: str) -> str | None:
+        """The name inside the plan of a view or table."""
+        plain = name.replace("`", "").lower()
+        if plain in self.views:
+            return self.views[plain]
+        table = find_table(self.tables, name)
+        return self.stored[table.name] if table else None
+
+    def table(self, name: str) -> str:
+        if found := self.find(name):
+            return found
+        names = [n for t in self.tables for n in (t.name, *t.aliases)]
+        self.fail("unknown-table", f"no table {name} in the contract{did_you_mean(name, names)}")
+
+    def location(self, path: Any) -> str:
+        if isinstance(path, list | tuple) and len(path) == 1:
+            [path] = path
+        table = find_location(self.tables, str(path))
+        if table:
+            return self.stored[table.name]
+        if written := self.views.get(str(path).rstrip("/").lower()):
+            return written
+        self.fail("unknown-table", f"no table of the contract is stored at {path}")
+
+
+def did_you_mean(name: str, names: Iterable[str]) -> str:
+    close = difflib.get_close_matches(name.lower(), [n.lower() for n in names], n=1)
+    return f". Did you mean {close[0]}?" if close else ""
+
+
+def place() -> tuple[str | None, int | None]:
+    """The nearest line of the user's code."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if not name.startswith(_LIBRARIES) and not name.startswith("<") and is_code(name):
+            return shorten(name), frame.f_lineno
+        frame = frame.f_back
+    return None, None
+
+
+def is_code(file: str) -> bool:
+    """Say whether a file is not part of Python itself."""
+    return Path(file).parent.name != "importlib" and Path(file).name not in (
+        "contextlib.py",
+        "functools.py",
+    )
+
+
+def shorten(file: str) -> str:
+    try:
+        return Path(file).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return file
+
+
+# Installing
+
+
+def install(recorder: Recorder) -> Session:
+    """Replace `pyspark` in this process, and return the session every caller gets."""
+    session = Session()
+    _fix_aliases()
+    _fix_branches()
+    _fix_type_names()
+    _fix_star()
+    _dataframe(recorder)
+    _grouped(recorder)
+    _session(recorder, session)
+    _functions()
+    _modules(recorder, session)
+    for name, relation in recorder.plans.sources.items():
+        columns = {_quoted(o.name): _type_text(o.type) for o in relation}
+        session.catalog._schema.add_table(name, columns, dialect="spark")
+    return session
+
+
+def _identifier(name: str) -> exp.Identifier:
+    plain = _WORD.fullmatch(name) and name.upper() not in Tokenizer.KEYWORDS
+    return exp.to_identifier(name, quoted=not plain)
+
+
+def _quoted(name: str) -> str:
+    return _identifier(name).sql("spark")
+
+
+def _type_text(kind: str | None) -> str:
+    try:
+        return exp.DataType.build(kind or "string", dialect="spark").sql("spark")
+    except SqlglotError:
+        return "string"
+
+
+def open_table(recorder: Recorder, session: Session, name: str, alias: str | None = None) -> Any:
+    """A DataFrame over a table or view, by its name inside the plan."""
+    if view := session.temp_views.get(name):
+        frame = view.copy()
+    else:
+        relation = recorder.plans.sources[name]
+        columns = [exp.column(_identifier(o.name)) for o in relation]
+        frame = session._create_df(exp.select(*columns).from_(name))
+        # Columns are lower case inside the plan. This is how the contract spells them.
+        frame.display_name_mapping.update(
+            {_quoted(o.name): o.origin.column for o in relation if o.origin}
+        )
+    if alias and _WORD.fullmatch(alias.lower()):
+        before, recorder.busy = recorder.busy, True
+        frame = frame.alias(alias)
+        recorder.busy = before
+    return frame
+
+
+def _fix_aliases() -> None:
+    """Keep SQLFrame from replacing a column that is named like an alias of a DataFrame."""
+    original = _normalize.replace_alias_name_with_cte_name
+
+    def replace(session: Any, context: Any, id: exp.Identifier, **options: Any) -> None:
+        parent = id.parent
+        if isinstance(parent, exp.Column | exp.Alias | exp.Lambda) and id.arg_key != "table":
+            return
+        original(session, context, id, **options)
+
+    _normalize.replace_alias_name_with_cte_name = replace
+
+
+def _fix_branches() -> None:
+    """Resolve ``df["x"]`` to the input that comes from ``df``.
+
+    When the first two inputs of a join come from one DataFrame, SQLFrame takes the first of
+    them for a column of any DataFrame, which would attribute it to the wrong table.
+    """
+    original = _normalize.replace_branch_and_sequence_ids_with_cte_name
+
+    def replace(session: Any, context: Any, id: exp.Identifier, **options: Any) -> None:
+        if id.name in session.known_branch_ids:
+            used = _normalize.get_cte_names_from_from_clause(context)
+            steps = [step for step in context.ctes if step.args.get("branch_id") == id.name]
+            if not steps:
+                return  # of the other side of a join, which is not in this query yet
+            inputs = [step for step in steps if step.alias_or_name in used]
+            if len(inputs) == 1:
+                _normalize._set_alias_name(id, inputs[0].alias_or_name)
+                return
+        original(session, context, id, **options)
+
+    _normalize.replace_branch_and_sequence_ids_with_cte_name = replace
+
+
+def _fix_type_names() -> None:
+    """Print types as Spark does, ``decimal(18,2)`` and not ``decimal(18, 2)``."""
+    for kind in (T.DecimalType, T.StructType, T.ArrayType, T.MapType):
+        original = kind.simpleString
+        kind.simpleString = lambda self, original=original: normalise(original(self))
+
+    def getitem(self: Any, key: Any) -> Any:
+        if isinstance(key, str):
+            return next(field for field in self.fields if field.name == key)
+        return self.fields[key]
+
+    T.StructType.__getitem__ = getitem
+    T.StructType.__iter__ = lambda self: iter(self.fields)
+    T.StructType.__len__ = lambda self: len(self.fields)
+    T.StructType.fieldNames = lambda self: [field.name for field in self.fields]
+
+
+def _fix_star() -> None:
+    """Expand ``o.*`` without quoting a name twice."""
+    original = DataFrame._expand_star
+
+    def expand(self: Any, column: Any) -> Any:
+        found = original(self, column)
+        for item in found:
+            name = item.expression.this
+            if isinstance(name, exp.Identifier) and name.this.startswith("`"):
+                name.set("this", name.this[1:-1].replace("``", "`"))
+        return found
+
+    DataFrame._expand_star = expand
+
+
+def _named_as_spark(recorder: Recorder, frame: Any, value: Any) -> Any:
+    """Give an expression without an alias the name Spark gives it, not SQLFrame's."""
+    if isinstance(value, list | tuple):
+        return [_named_as_spark(recorder, frame, item) for item in value]
+    if not isinstance(value, Column):
+        return value
+    expression = value.expression
+    inner = expression.unalias()
+    if isinstance(expression, exp.Alias):
+        if expression.alias == "count(*)":  # from agg({"*": "count"})
+            return Column(inner).alias("count(1)")
+        if not _MADE_UP.fullmatch(expression.alias):
+            return value
+    if isinstance(inner, exp.Column | exp.Star | exp.Aliases | exp.Literal):
+        return value
+    if isinstance(inner, exp.Cast) and isinstance(inner.this, exp.Column):
+        return Column(inner).alias(inner.this.name)
+    if isinstance(inner, exp.Explode):  # and its subclasses
+        names = ["pos"] if isinstance(inner, exp.Posexplode) else []
+        types = {o.name: o.type or "" for o in recorder.read(frame.expression)}
+        is_map = types.get(inner.this.name.lower(), "").startswith("map")
+        return Column(inner).alias(*names, *(["key", "value"] if is_map else ["col"]))
+    return Column(inner).alias(_spark_name(inner))
+
+
+def _spark_name(expression: exp.Expression) -> str:
+    plain = expression.copy().transform(lambda e: e.this if isinstance(e, exp.Paren) else e)
+    for column in plain.find_all(exp.Column):
+        column.set("table", None)
+        column.this.set("quoted", False)
+        if shown := column.meta.get("display_name"):
+            column.this.set("this", shown)
+    for part in list(plain.find_all(exp.Binary)):
+        if part.parent is not None and not isinstance(part, exp.Dot | exp.Paren):
+            part.replace(exp.Paren(this=part.copy()))
+    text = plain.sql("spark", normalize_functions="lower")
+    if isinstance(plain, exp.Binary) and not isinstance(plain, exp.Dot):
+        text = f"({text})"
+    return text.replace("count(*)", "count(1)").replace("'", "")
+
+
+# DataFrames
+
+
+def _references(value: Any) -> list[exp.Column]:
+    """The columns that a value given by the user names."""
+    if value is None or isinstance(value, bool | int | float):
+        return []
+    if isinstance(value, list | tuple | set):
+        return [found for item in value for found in _references(item)]
+    if isinstance(value, dict):
+        return _references(list(value.values()))
+    if isinstance(value, str | exp.Expression):
+        value = Column.ensure_col(value)
+    if not isinstance(value, Column):
+        return []
+    result = []
+    for column in value.expression.find_all(exp.Column):
+        lambdas = []
+        node = column.parent
+        while node is not None:
+            if isinstance(node, exp.Lambda):
+                lambdas += [variable.name for variable in node.expressions]
+            if isinstance(node, exp.Query):
+                break
+            node = node.parent
+        if node is None and column.name not in lambdas and not isinstance(column.this, exp.Star):
+            result.append(column)
+    return result
+
+
+def _condition(value: Any) -> Any:
+    return sqlglot.parse_one(value, dialect="spark") if isinstance(value, str) else value
+
+
+def _check_names(recorder: Recorder, frame: Any, values: Any) -> None:
+    """Report a name that the DataFrame has not, or has twice."""
+    columns = [name.lower() for name in frame._columns]
+    if "*" in columns:
+        return
+    for column in _references(values):
+        if not column.table and (found := columns.count(column.name.lower())) != 1:
+            recorder.unresolved(column.name, frame.columns, found > 1)
+
+
+def _on(recorder: Recorder, frame: Any, other: Any, on: Any = None, *_: Any, **__: Any) -> None:
+    items = on if isinstance(on, list | tuple) else [on]
+    if any(isinstance(item, str) for item in items):
+        _check_names(recorder, frame, on)
+        _check_names(recorder, other, on)
+        return
+    both = [name.lower() for name in (*frame._columns, *other._columns)]
+    for column in _references(on):
+        if not column.table and (found := both.count(column.name.lower())) != 1:
+            recorder.unresolved(column.name, [*frame.columns, *other.columns], found > 1)
+
+
+def _columns_of(*places: int | str) -> Callable[..., Any]:
+    """Pick the arguments that name columns: by position, or all of them."""
+
+    def pick(recorder: Recorder, frame: Any, *args: Any, **kwargs: Any) -> None:
+        values = [args[i] for i in places if isinstance(i, int) and i < len(args)]
+        values += [kwargs[i] for i in places if isinstance(i, str) and i in kwargs]
+        _check_names(recorder, frame, values if places else list(args))
+
+    return pick
+
+
+_NAMES: dict[str, Callable[..., Any]] = {
+    "select": _columns_of(),
+    "groupBy": _columns_of(),
+    "groupby": _columns_of(),
+    "cube": _columns_of(),
+    "rollup": _columns_of(),
+    "withColumn": _columns_of(1, "col"),
+    "withColumns": _columns_of(0, "colsMap"),
+    "dropDuplicates": _columns_of(0, "subset"),
+    "drop_duplicates": _columns_of(0, "subset"),
+    "dropna": _columns_of(2, "subset"),
+    "fillna": _columns_of(1, "subset"),
+    "join": _on,
+}
+_NAMING = ("select", "agg", "groupBy", "groupby", "cube", "rollup")
+_FILTERS = ("where", "filter")
+_SORTS = ("orderBy", "sort", "sortWithinPartitions")
+
+
+def _dataframe(recorder: Recorder) -> None:
+    plain = ("copy", "sql", "lineage", "transform")
+    methods = {
+        name: value
+        for name in dir(DataFrame)
+        if not name.startswith("_") and name not in plain
+        if callable(value := getattr(DataFrame, name))
+    }
+    methods["sortWithinPartitions"] = DataFrame.orderBy
+    methods |= _added_methods(recorder)
+    for name, method in methods.items():
+        if name in _FILTERS or name in _SORTS:
+            method = _over_dropped_columns(recorder, method, name in _FILTERS)
+        setattr(DataFrame, name, _step(recorder, method, _NAMES.get(name), name in _NAMING))
+    for name, returned in _ACTIONS.items():
+        setattr(DataFrame, name, _action(recorder, name, returned))
+    for name in ("show", "printSchema", "explain"):
+        setattr(DataFrame, name, lambda self, *args, **kwargs: None)
+    for name in ("cache", "persist", "unpersist", "checkpoint", "localCheckpoint"):
+        setattr(DataFrame, name, lambda self, *args, **kwargs: self)
+    for name in _UNSUPPORTED:
+        if name in vars(DataFrame) or hasattr(DataFrame, name):
+            setattr(DataFrame, name, property(_refuse(recorder, f"DataFrame.{name}")))
+
+    original_item = DataFrame.__getitem__
+
+    def getattribute(self: Any, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name in _UNSUPPORTED:
+            recorder.unsupported(f"DataFrame.{name}")
+        if hasattr(DataFrame, name):  # a property that failed with an AttributeError
+            recorder.fail("not-checked", f"DataFrame.{name} could not be worked out")
+        if name.lower() not in [column.lower() for column in self._columns]:
+            # Spark raises here too, so this counts only if nothing catches it.
+            message = f"no column {name}{did_you_mean(name, self.columns)}"
+            raise NoAttribute(Finding("unknown-column", ERROR, message, *place()))
+        return self[name]
+
+    def getitem(self: Any, item: Any) -> Any:
+        if isinstance(item, list | tuple):
+            return self.select(*item)
+        if isinstance(item, Column):
+            return self.filter(item)
+        if isinstance(item, int):
+            item = self.columns[item]
+        if not recorder.busy:
+            with recorder.step():
+                _check_names(recorder, self, item)
+        name = Column.ensure_col(item).expression
+        return original_item(self, _quoted(name.name)) if not name.table else Column(name)
+
+    DataFrame.__getattr__ = getattribute
+    DataFrame.__getitem__ = getitem
+    DataFrame.schema = property(lambda self: _schema(recorder, self))
+    DataFrame.dtypes = property(
+        lambda self: [(f.name, f.dataType.simpleString()) for f in self.schema.fields]
+    )
+    DataFrame.write = property(lambda self: Writer(recorder, self))
+    DataFrame.writeTo = lambda self, name: WriterV2(recorder, self, name)
+    DataFrame.isStreaming = False
+
+
+def _refuse(recorder: Recorder, what: str) -> Callable[[Any], NoReturn]:
+    return lambda self: recorder.unsupported(what)
+
+
+def _step(recorder: Recorder, method: Any, names: Any = None, renames: bool = False) -> Any:
+    """Wrap a method so that a call from the user's code is checked as it is made."""
+
+    def call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if recorder.busy:
+            return method(self, *args, **kwargs)
+        with recorder.step():
+            if names:
+                names(recorder, self, *args, **kwargs)
+            if renames:
+                frame = self if isinstance(self, DataFrame) else self._df
+                args = tuple(_named_as_spark(recorder, frame, arg) for arg in args)
+            result = method(self, *args, **kwargs)
+            if isinstance(result, DataFrame):
+                recorder.read(result.expression)
+            return result
+
+    # SQLFrame calls `df.select.__wrapped__` to get past its own decorator.
+    call.__wrapped__ = getattr(method, "__wrapped__", method)  # type: ignore[attr-defined]
+    call.__name__ = getattr(method, "__name__", "call")
+    return call
+
+
+def _over_dropped_columns(recorder: Recorder, method: Any, is_filter: bool) -> Any:
+    """Let a filter or sort use a column that the select before it left out, as Spark does."""
+
+    def call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        given = [_condition(arg) for arg in args] if is_filter else list(args)
+        references = _references([given, list(kwargs.values()) if is_filter else []])
+        names = [name.lower() for name in self._columns]
+        missing = {c.name.lower() for c in references if c.name.lower() not in names}
+        expression = self.expression
+        grouped = expression.args.get("group") or expression.args.get("distinct")
+        if missing and not grouped and len(set(names)) == len(names):
+            inputs = recorder.plans.inputs(expression)
+            owners = {m: [i for i, columns in inputs.items() if m in columns] for m in missing}
+            aggregated = any(e.find(exp.AggFunc) for e in expression.expressions)
+            if all(len(owner) == 1 for owner in owners.values()) and not aggregated:
+                extra = [exp.column(_identifier(m), table=owner[0]) for m, owner in owners.items()]
+                wide = self.copy(expression=expression.select(*extra))
+                kept = [Column(exp.column(_identifier(name))) for name in names]
+                return method(wide, *args, **kwargs).select(*kept)
+        _check_names(recorder, self, given)
+        return method(self, *args, **kwargs)
+
+    call.__wrapped__ = getattr(method, "__wrapped__", method)  # type: ignore[attr-defined]
+    return call
+
+
+def _added_methods(recorder: Recorder) -> dict[str, Any]:
+    """Methods of PySpark's DataFrame that SQLFrame lacks, or has with another behaviour."""
+    register = DataFrame.createOrReplaceTempView
+    except_all = DataFrame.exceptAll
+
+    def renamed(self: Any, names: dict[str, str]) -> Any:
+        # SQLFrame reads the names as SQL, and then does not find `sum(amount)`. Spark ignores
+        # a column that is not there.
+        new = {old.lower(): name for old, name in names.items()}
+        columns = [
+            Column(e.unalias().copy()).alias(_quoted(new[e.alias_or_name.lower()]))
+            if e.alias_or_name.lower() in new
+            else e.copy()
+            for e in self.expression.expressions
+        ]
+        # `__wrapped__` keeps the inputs of a join in reach, so that `df["x"]` still finds its own.
+        result = DataFrame.select.__wrapped__(self, *columns, skip_update_display_name_mapping=True)
+        result.last_op = max(self.last_op, _SELECT)
+        result.display_name_mapping.update({_quoted(n.lower()): n for n in new.values()})
+        return result
+
+    def view(self: Any, name: str) -> None:
+        inside = f"dazsqlcheck_view_{len(self.session.temp_views)}"
+        register(self, inside)
+        recorder.plans.sources[inside] = recorder.read(self.expression)
+        recorder.views[name.replace("`", "").rstrip("/").lower()] = inside
+
+    def select_expr(self: Any, *texts: Any) -> Any:
+        flat = [t for text in texts for t in (text if isinstance(text, list) else [text])]
+        columns = [t if t.strip() == "*" else F.expr(t) for t in flat]
+        _check_names(recorder, self, columns)
+        return self.select(*columns)
+
+    def opaque(self: Any, function: Any, schema: Any, *_: Any, **__: Any) -> Any:
+        return _opaque(recorder, self.session, "mapInPandas", schema)
+
+    def rollup(self: Any, *columns: Any) -> Any:
+        # The columns are those of groupBy, and stage 3 will need to know that it is not one.
+        return self.groupBy(*columns)
+
+    return {
+        "withColumnsRenamed": renamed,
+        "withColumnRenamed": lambda self, old, new: renamed(self, {old: new}),
+        "createOrReplaceTempView": view,
+        "createTempView": view,
+        "createGlobalTempView": lambda self, name: view(self, f"global_temp.{name}"),
+        "createOrReplaceGlobalTempView": lambda self, name: view(self, f"global_temp.{name}"),
+        "selectExpr": select_expr,
+        "mapInPandas": opaque,
+        "mapInArrow": opaque,
+        "rollup": rollup,
+        "cube": rollup,
+        "subtract": lambda self, other: except_all(self, other).distinct(),
+        "sample": lambda self, *args, **kwargs: self.copy(),
+        "randomSplit": lambda self, weights, seed=None: [self.copy() for _ in weights],
+        "repartition": _partitioned(recorder),
+        "repartitionByRange": _partitioned(recorder),
+        "coalesce": lambda self, number: self.copy(),
+        "hint": lambda self, *args: self.copy(),
+        "melt": DataFrame.unpivot,
+    }
+
+
+def _partitioned(recorder: Recorder) -> Any:
+    def call(self: Any, *args: Any) -> Any:
+        _check_names(recorder, self, list(args))
+        return self.copy()
+
+    return call
+
+
+def _opaque(recorder: Recorder, session: Any, name: str, schema: Any) -> Any:
+    recorder.add("unknown", WARNING, f"{name} runs Python: only the names of its columns are known")
+    return session.createDataFrame([], schema)
+
+
+def _row(frame: Any) -> Any:
+    # NULL is what every column may hold, and code that reads it goes on.
+    return T.Row(**dict.fromkeys(frame.columns))
+
+
+def _pandas(frame: Any) -> Any:
+    import pandas
+
+    return pandas.DataFrame([dict.fromkeys(frame.columns)])
+
+
+def _rows(frame: Any, number: int | None = None) -> Any:
+    return [_row(frame)]
+
+
+_ACTIONS: dict[str, Callable[..., Any]] = {
+    "count": lambda frame: 1,
+    "isEmpty": lambda frame: False,
+    "collect": _rows,
+    "take": _rows,
+    "tail": _rows,
+    "head": lambda frame, n=None: _row(frame) if n is None else [_row(frame)],
+    "first": _row,
+    "toLocalIterator": lambda frame, *_, **__: iter(_rows(frame)),
+    "toPandas": _pandas,
+}
+
+
+def _action(recorder: Recorder, name: str, returned: Callable[..., Any]) -> Any:
+    def call(self: Any, *args: Any, **kwargs: Any) -> Any:
+        recorder.action(f"{name}()")
+        return returned(self, *args, **kwargs)
+
+    return call
+
+
+class UnknownType(T.DataType):  # type: ignore[misc]
+    """The type of an expression: Spark's rules for it are not built in yet."""
+
+    def simpleString(self) -> str:
+        return "unknown"
+
+    def __repr__(self) -> str:
+        return "UnknownType()"
+
+
+def _schema(recorder: Recorder, frame: Any) -> Any:
+    fields, unknown = [], []
+    for name, output in zip(frame.columns, recorder.read(frame.expression), strict=True):
+        try:
+            kind = sqlglot_to_spark(exp.DataType.build(output.type or "", dialect="spark"))
+        except (SqlglotError, ValueError, KeyError, NotImplementedError):
+            kind = UnknownType()
+            unknown.append(name)
+        fields.append(T.StructField(name, kind))
+    if unknown:
+        recorder.add(
+            "unknown", WARNING, f"the schema was read, and the type of {', '.join(unknown)} "
+            "is not known"
+        )  # fmt: skip
+    return T.StructType(fields)
+
+
+def _grouped(recorder: Recorder) -> None:
+    def by_dict_or_columns(recorder: Recorder, group: Any, *columns: Any) -> None:
+        if columns and isinstance(columns[0], dict):
+            columns = tuple(name for name in columns[0] if name != "*")
+        _check_names(recorder, group._df, list(columns))
+
+    apply = GroupedData._get_function_applied_columns
+
+    def applied(self: Any, name: str, columns: Any) -> Any:
+        return _named_as_spark(recorder, self._df, list(apply(self, name, columns)))
+
+    GroupedData._get_function_applied_columns = applied
+    for name in ("agg", "count", "mean", "avg", "max", "min", "sum"):
+        method = getattr(GroupedData, name)
+        step = _step(recorder, method, by_dict_or_columns, renames=name == "agg")
+        setattr(GroupedData, name, step)
+    pivot = GroupedData.pivot
+
+    def checked_pivot(self: Any, column: str, values: Any = None) -> Any:
+        if recorder.busy:
+            return pivot(self, column, values)
+        with recorder.step():
+            _check_names(recorder, self._df, column)
+            if values is None:
+                recorder.unsupported("pivot() without a list of values", ": its columns are data")
+            return pivot(self, column, values)
+
+    def opaque(self: Any, function: Any, schema: Any) -> Any:
+        return _opaque(recorder, self._df.session, "applyInPandas", schema)
+
+    GroupedData.pivot = checked_pivot
+    GroupedData.applyInPandas = opaque
+    GroupedData.applyInArrow = opaque
+    GroupedData.__getattr__ = lambda self, name: _missing(recorder, "GroupedData", name)
+
+
+def _missing(recorder: Recorder, owner: str, name: str) -> NoReturn:
+    if name.startswith("__"):
+        raise AttributeError(name)
+    recorder.unsupported(f"{owner}.{name}")
+
+
+# Reading and writing
+
+
+class Strict:
+    """An object of which only part is imitated. Any other attribute is a finding."""
+
+    _owner = ""
+
+    def __init__(self, recorder: Recorder) -> None:
+        self._recorder = recorder
+
+    def __getattr__(self, name: str) -> NoReturn:
+        if name in ("_jvm", "_jsparkSession", "_jsc", "_gateway", "_jdf"):
+            self._recorder.unsupported(f"{self._owner}.{name}", JVM_ADVICE)
+        _missing(self._recorder, self._owner, name)
+
+
+JVM_ADVICE = (
+    ": it calls Java. Name the function of your library that does so, and the table it "
+    "returns, under [tool.dazsqlcheck.readers] in pyproject.toml"
+)
+
+
+class Reader(Strict):
+    """``spark.read``."""
+
+    _owner = "spark.read"
+
+    def __init__(self, recorder: Recorder, session: Any) -> None:
+        super().__init__(recorder)
+        self._session, self._options = session, dict[str, Any]()
+
+    def format(self, source: str) -> "Reader":
+        return self
+
+    schema = format
+
+    def option(self, key: str, value: Any) -> "Reader":
+        self._options[key.lower()] = value
+        return self
+
+    def options(self, **options: Any) -> "Reader":
+        self._options |= {key.lower(): value for key, value in options.items()}
+        return self
+
+    def table(self, tableName: str) -> Any:
+        return self._session.table(tableName)
+
+    def load(self, path: Any = None, *_: Any, **options: Any) -> Any:
+        self.options(**options)
+        path = path if path is not None else self._options.get("path")
+        if path is None:
+            self._recorder.unsupported("load() without a path")
+        name = self._recorder.location(path)
+        return open_table(self._recorder, self._session, name)
+
+    parquet = delta = orc = json = csv = text = load
+
+
+class Writer(Strict):
+    """``df.write``: nothing is written, and what would have been is recorded."""
+
+    _owner = "df.write"
+
+    def __init__(self, recorder: Recorder, frame: Any) -> None:
+        super().__init__(recorder)
+        self._frame, self._options = frame, dict[str, Any]()
+
+    def option(self, key: str, value: Any) -> "Writer":
+        self._options[key.lower()] = value
+        return self
+
+    def options(self, **options: Any) -> "Writer":
+        self._options |= {key.lower(): value for key, value in options.items()}
+        return self
+
+    def mode(self, saveMode: Any) -> "Writer":
+        return self
+
+    format = mode
+
+    def partitionBy(self, *columns: Any) -> "Writer":
+        _check_names(self._recorder, self._frame, list(columns))
+        return self
+
+    sortBy = clusterBy = partitionBy
+
+    def bucketBy(self, number: int, *columns: Any) -> "Writer":
+        return self.partitionBy(*columns)
+
+    def save(self, path: Any = None, *_: Any, partitionBy: Any = None, **__: Any) -> None:
+        self.partitionBy(partitionBy)
+        self._write(path if path is not None else self._options.get("path"))
+
+    parquet = orc = json = csv = text = save
+
+    def saveAsTable(self, name: str, *_: Any, partitionBy: Any = None, **__: Any) -> None:
+        self.save(name, partitionBy=partitionBy)
+
+    insertInto = saveAsTable
+
+    def _write(self, target: Any) -> None:
+        write(self._recorder, self._frame, target)
+
+
+def write(recorder: Recorder, frame: Any, target: Any) -> None:
+    recorder.outputs += 1
+    if target is not None:
+        frame.createOrReplaceTempView(str(target))  # so that it can be read back
+
+
+class WriterV2(Strict):
+    """``df.writeTo(name)``."""
+
+    _owner = "df.writeTo()"
+
+    def __init__(self, recorder: Recorder, frame: Any, name: str) -> None:
+        super().__init__(recorder)
+        self._frame, self._name = frame, name
+
+    def option(self, *_: Any, **__: Any) -> "WriterV2":
+        return self
+
+    using = options = tableProperty = option
+
+    def partitionedBy(self, *columns: Any) -> "WriterV2":
+        _check_names(self._recorder, self._frame, list(columns))
+        return self
+
+    def append(self, *_: Any) -> None:
+        write(self._recorder, self._frame, self._name)
+
+    create = replace = createOrReplace = overwrite = overwritePartitions = append
+
+
+# Session
+
+
+class Conf(Strict):
+    """``spark.conf``."""
+
+    _owner = "spark.conf"
+
+    def __init__(self, recorder: Recorder) -> None:
+        super().__init__(recorder)
+        self._values: dict[str, Any] = {}
+
+    def set(self, key: str, value: Any) -> None:
+        self._values[key] = value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._values.get(key, default)
+
+    def unset(self, key: str) -> None:
+        self._values.pop(key, None)
+
+
+class Broadcast:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+class Context(Strict):
+    """``spark.sparkContext``."""
+
+    _owner = "SparkContext"
+    applicationId = appName = "dazsqlcheck"
+
+    def getOrCreate(self, *_: Any) -> "Context":
+        return self
+
+    __call__ = getOrCreate
+
+    def setLogLevel(self, level: str) -> None:
+        """Do nothing."""
+
+    setJobDescription = setCheckpointDir = setLogLevel
+
+    def broadcast(self, value: Any) -> Broadcast:
+        return Broadcast(value)
+
+
+def _session(recorder: Recorder, session: Any) -> None:
+    original_sql = Session._sql
+    conf, context = Conf(recorder), Context(recorder)
+
+    def table(self: Any, tableName: str) -> Any:
+        name = tableName.replace("`", "")
+        return open_table(recorder, self, recorder.table(tableName), name.split(".")[-1])
+
+    def sql(self: Any, query: Any, dialect: Any = None, qualify: bool = True) -> Any:
+        if recorder.busy:
+            return _run_sql(recorder, original_sql, self, query)
+        with recorder.step():
+            return _run_sql(recorder, original_sql, self, query)
+
+    def missing(self: Any, name: str) -> NoReturn:
+        if name in ("_jvm", "_jsparkSession", "_jsc", "_sc"):
+            recorder.unsupported(f"spark.{name}", JVM_ADVICE)
+        # SQLFrame asks for attributes of its own before it sets them.
+        if name.startswith("_") or name in ("input_dialect", "output_dialect"):
+            raise AttributeError(name)
+        recorder.unsupported(f"spark.{name}")
+
+    Session.table = table
+    Session._sql = sql
+    Session.read = property(lambda self: Reader(recorder, self))
+    Session.conf = conf
+    Session.sparkContext = context
+    Session.version = "4.0.0"
+    Session.stop = lambda self: None
+    Session.newSession = Session.copy = lambda self: self
+    Session.getActiveSession = Session.active = staticmethod(lambda: session)
+    Session.__enter__ = lambda self: self
+    Session.__exit__ = lambda self, *_: None
+    Session.__getattr__ = missing
+    UDFRegistration.register = lambda self, name, f, returnType=None: _udf(f, returnType, name)
+    Catalog.tableExists = lambda self, tableName, dbName=None: bool(
+        recorder.find(f"{dbName}.{tableName}" if dbName else tableName)
+    )
+    for name in [
+        "cacheTable",
+        "clearCache",
+        "dropGlobalTempView",
+        "dropTempView",
+        "refreshByPath",
+        "refreshTable",
+        "setCurrentCatalog",
+        "setCurrentDatabase",
+        "uncacheTable",
+    ]:
+        setattr(Catalog, name, lambda self, *args, **kwargs: None)
+
+
+def _run_sql(recorder: Recorder, original: Any, session: Any, query: Any) -> Any:
+    text = query if isinstance(query, str) else query.sql("spark")
+    try:
+        statement = sqlglot.parse_one(text, dialect="spark")
+    except SqlglotError as error:
+        recorder.fail("not-checked", f"the SQL cannot be parsed: {error}")
+    target = None
+    if isinstance(statement, exp.Create | exp.Insert) and isinstance(
+        statement.expression, exp.Query
+    ):
+        target = statement
+        body = statement.expression
+        if steps := statement.args.get("with_"):
+            body.set("with_", steps)
+    elif isinstance(statement, exp.Query):
+        body = statement
+    else:
+        kind = text.split(maxsplit=1)[0].upper() if text.strip() else "an empty text"
+        recorder.unsupported(f"spark.sql with {kind}")
+    _bind_tables(recorder, session, body)
+    recorder.read(body, record=False)
+    if not isinstance(body, exp.Select):
+        # SQLFrame takes a union only inside a query.
+        body = exp.select("*").from_(body.subquery("dazsqlcheck_union"))
+    frame = original(session, body.sql("spark"))
+    recorder.read(frame.expression)
+    if target is None:
+        return frame
+    into = target.this.find(exp.Table)
+    name = ".".join(part.name for part in into.parts)
+    if isinstance(target, exp.Create) and target.kind == "VIEW":
+        frame.createOrReplaceTempView(name)
+    else:
+        write(recorder, frame, name)
+    return session.createDataFrame([], "result string")
+
+
+def _bind_tables(recorder: Recorder, session: Any, query: exp.Expression) -> None:
+    """Point each table of a query at the contract's table, under the name it had."""
+    steps = {step.alias.lower() for step in query.find_all(exp.CTE)}
+    for table in list(query.find_all(exp.Table)):
+        if not isinstance(table.this, exp.Identifier):
+            continue  # a function that returns a table
+        name = ".".join(part.name for part in table.parts)
+        if name.lower() in steps or name in session.temp_views:
+            continue
+        if table.db.lower() in ("delta", "parquet") and "/" in table.name:
+            inside = recorder.location(table.name)
+        else:
+            inside = recorder.table(name)
+        if not table.alias:
+            table.set("alias", exp.TableAlias(this=table.this.copy()))
+        table.set("this", exp.to_identifier(inside))
+        table.set("db", None)
+        table.set("catalog", None)
+    for column in query.find_all(exp.Column):
+        if column.args.get("db") and column.table.lower() not in steps:
+            named = {t.alias.lower() for t in query.find_all(exp.Table)}
+            if column.table.lower() in named and column.db.lower() not in named:
+                column.set("db", None)
+                column.set("catalog", None)
+
+
+# Functions
+
+
+def _udf(function: Any, returns: Any = None, name: str | None = None) -> Any:
+    """A Python function as an opaque call."""
+    label = name or getattr(function, "__name__", "udf")
+    label = label if label.isidentifier() else "udf"
+
+    def call(*columns: Any) -> Any:
+        given = [Column.ensure_col(column).expression for column in columns]
+        return Column(exp.Anonymous(this=label, expressions=given))
+
+    call.func, call.returnType = function, returns  # type: ignore[attr-defined]
+    call.asNondeterministic = lambda: call  # type: ignore[attr-defined]
+    return call
+
+
+def _functions() -> None:
+    def udf(f: Any = None, returnType: Any = None, *_: Any, **__: Any) -> Any:
+        if callable(f):
+            return _udf(f, returnType)
+        return lambda function: _udf(function, f or returnType)  # used as a decorator
+
+    F.udf = F.pandas_udf = F.arrow_udf = udf
+    F.broadcast = lambda df: df
+
+
+class Module(ModuleType):
+    """A module of which only part is imitated."""
+
+    advice = " by this check"
+
+    def __getattr__(self, name: str) -> NoReturn:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise NoAttribute(
+            Finding("not-checked", ERROR, f"{self.__name__}.{name} is not supported", *place())
+        )
+
+
+class StorageLevel:
+    """Names only: nothing is stored."""
+
+    NONE = DISK_ONLY = DISK_ONLY_2 = DISK_ONLY_3 = MEMORY_ONLY = MEMORY_ONLY_2 = None
+    MEMORY_AND_DISK = MEMORY_AND_DISK_2 = MEMORY_AND_DISK_DESER = OFF_HEAP = None
+
+
+class SparkConf:
+    """Settings, which change nothing here."""
+
+    def set(self, *_: Any) -> "SparkConf":
+        return self
+
+    setAppName = setMaster = setAll = setIfMissing = set
+
+
+def _modules(recorder: Recorder, session: Any) -> None:
+    sql = sys.modules["pyspark.sql"]
+    context = Session.sparkContext
+
+    # SQLFrame registers some of these. The others Python would load a second time from
+    # SQLFrame's folder, as classes that `isinstance` does not recognise.
+    for name in ("catalog", "column", "functions", "types", "window"):
+        module = importlib.import_module(f"sqlframe.standalone.{name}")
+        sys.modules[f"pyspark.sql.{name}"] = module
+        setattr(sql, name, module)
+
+    def add(name: str, **members: Any) -> None:
+        module = Module(name)
+        vars(module).update(members)
+        sys.modules[name] = module
+
+    add("pyspark", sql=sql, SparkContext=context, SparkConf=SparkConf, StorageLevel=StorageLevel)
+    vars(sys.modules["pyspark"]).update(__path__=[], __version__="4.0.0")
+    add("pyspark.context", SparkContext=context)
+    add("pyspark.conf", SparkConf=SparkConf)
+    add("pyspark.storagelevel", StorageLevel=StorageLevel)
+    errors = {
+        name: type(name, (Exception,), {})
+        for name in ("PySparkException", "AnalysisException", "ParseException", "PythonException",
+                     "IllegalArgumentException", "PySparkTypeError", "PySparkValueError")
+    }  # fmt: skip
+    add("pyspark.errors", **errors)
+    add("pyspark.sql.utils", **errors)
+    add("pyspark.sql.connect", __path__=[])
+    add("pyspark.sql.connect.dataframe", DataFrame=DataFrame)
+    add("pyspark.sql.connect.session", SparkSession=Session)
+    for name in ("context", "conf", "storagelevel", "errors"):
+        setattr(sys.modules["pyspark"], name, sys.modules[f"pyspark.{name}"])
+    sys.modules.pop("pyspark.testing", None)
+
+    class DeltaTable(Strict):
+        """``delta.tables.DeltaTable``, for reading."""
+
+        _owner = "DeltaTable"
+
+        def __init__(self, frame: Any) -> None:
+            super().__init__(recorder)
+            self._frame = frame
+
+        @classmethod
+        def forPath(cls, spark: Any, path: str, *_: Any) -> "DeltaTable":
+            return cls(open_table(recorder, session, recorder.location(path)))
+
+        @classmethod
+        def forName(cls, spark: Any, name: str) -> "DeltaTable":
+            return cls(session.table(name))
+
+        def alias(self, name: str) -> "DeltaTable":
+            return DeltaTable(self._frame.alias(name))
+
+        def toDF(self) -> Any:
+            return self._frame
+
+    add("delta", DeltaTable=DeltaTable, __path__=[])
+    add("delta.tables", DeltaTable=DeltaTable)

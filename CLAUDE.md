@@ -36,6 +36,12 @@ belongs in `py-actions`, not here.
   package sees of it. `yamlfile.py`: text in and out without disturbing layout.
 - `delta.py`: the only module that touches storage. `init.py`: `init` and its
   guesses. `types.py`: Spark type names.
+- `check.py`: `check()`, which starts a process for each function. `worker.py`:
+  that process: binds parameters, calls the function. `report.py`: the result.
+- `layer.py`: `pyspark` without Spark, by changing SQLFrame in place. Only the
+  worker may import it, or `readers.py`, the entry points.
+- `plan.py`: reads the queries: unknown columns, and what each join compares.
+- `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
 
 ## Rules
 

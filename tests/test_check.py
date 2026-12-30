@@ -1,0 +1,904 @@
+"""`check()` end to end: each test writes a job, and the job is traced in its own process."""
+
+import textwrap
+
+import pytest
+
+import dazsqlcheck as dsc
+
+CONTRACT = """\
+apiVersion: v3.2.0
+kind: DataContract
+id: shop
+version: 1.0.0
+status: active
+servers:
+  - server: lake
+    type: azure
+    format: delta
+    location: abfss://sales@examplelake.dfs.core.windows.net/gold/{model}
+  - server: warehouse
+    type: databricks
+    catalog: main
+    schema: sales
+schema:
+  - name: customers
+    properties:
+      - {name: customer_id, physicalType: bigint, primaryKey: true}
+      - {name: country, physicalType: string}
+  - name: orders
+    customProperties:
+      - {property: aliases, value: [gold.orders_v2]}
+    properties:
+      - {name: order_id, physicalType: bigint, primaryKey: true}
+      - name: customer_id
+        physicalType: bigint
+        relationships: [{type: foreignKey, to: customers.customer_id}]
+      - {name: order_date, physicalType: date}
+      - {name: amount, physicalType: "decimal(18,2)"}
+      - {name: tags, physicalType: "array<string>"}
+      - {name: address, physicalType: "struct<city:string,zip:string>"}
+      - {name: Ship Mode, physicalType: string}
+  - name: order_items
+    properties:
+      - {name: order_id, physicalType: bigint, primaryKey: true, primaryKeyPosition: 1,
+         relationships: [{type: foreignKey, to: orders.order_id}]}
+      - {name: line_no, physicalType: int, primaryKey: true, primaryKeyPosition: 2}
+      - {name: qty, physicalType: int}
+  - name: parcels
+    relationships:
+      - type: foreignKey
+        from: [parcels.order_id, parcels.line_no]
+        to: [order_items.order_id, order_items.line_no]
+    properties:
+      - {name: order_id, physicalType: bigint}
+      - {name: line_no, physicalType: int}
+      - {name: weight, physicalType: double}
+"""
+
+LAKE = "abfss://sales@examplelake.dfs.core.windows.net/gold"
+
+IMPORTS = """\
+import functools
+from typing import Annotated
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
+"""
+
+
+@pytest.fixture
+def contract():
+    return dsc.Contract(CONTRACT)
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    """Write a module called jobs and return a function that checks one of its functions."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(tmp_path)
+    # Two versions of one size, written in one second, would share their bytecode.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    def write(source, name="f", **options):
+        text = IMPORTS + textwrap.dedent(source)
+        (tmp_path / "jobs.py").write_text(text, encoding="utf-8")
+        return dsc.check(f"jobs:{name}", dsc.Contract(CONTRACT), **options)
+
+    return write
+
+
+def rules(report):
+    return [finding.rule for finding in report.findings]
+
+
+def line_of(tmp_path, text):
+    lines = (tmp_path / "jobs.py").read_text(encoding="utf-8").splitlines()
+    return next(number for number, line in enumerate(lines, 1) if text in line)
+
+
+# Shapes of function (design 5.3)
+
+SHAPES = {
+    "frames in, frame out": """
+        def f(orders: DataFrame, customers: DataFrame):
+            return orders.join(customers, "customer_id").select("COLUMN")
+        """,
+    "session in, reads inside": f"""
+        def f(spark: SparkSession):
+            orders = spark.read.format("delta").load("{LAKE}/orders/")
+            return orders.join(spark.table("customers"), "customer_id").select("COLUMN")
+        """,
+    "writes and returns nothing": f"""
+        def f():
+            spark = SparkSession.builder.appName("job").config("a", "b").getOrCreate()
+            orders = spark.table("main.sales.orders")
+            both = orders.join(spark.table("customers"), "customer_id").select("COLUMN")
+            both.write.format("delta").mode("overwrite").partitionBy("COLUMN").save("{LAKE}/out")
+        """,
+    "sql text inside": """
+        def f(spark: SparkSession):
+            return spark.sql(
+                "SELECT o.COLUMN FROM orders o JOIN main.sales.customers c "
+                "ON o.customer_id = c.customer_id"
+            )
+        """,
+    "sql over a temp view": """
+        def f(orders: DataFrame, spark: SparkSession):
+            orders.filter("amount > 0").createOrReplaceTempView("big")
+            return spark.sql(
+                "SELECT big.COLUMN FROM big JOIN customers USING (customer_id)"
+            )
+        """,
+    "an action in the middle": """
+        def f(orders: DataFrame, customers: DataFrame):
+            if orders.count() == 0:
+                return orders
+            return orders.join(customers, "customer_id").select("COLUMN")
+        """,
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_each_shape_passes_and_its_misspelling_fails(job, shape):
+    good = job(SHAPES[shape].replace("COLUMN", "amount"))
+    assert good.ok, str(good)
+    assert any("orders.customer_id -> customers.customer_id" in line for line in good.proven)
+    bad = job(SHAPES[shape].replace("COLUMN", "amuont"))
+    assert not bad.ok
+    [finding] = [f for f in bad.findings if f.severity == "error"]
+    assert finding.rule == "unknown-column"
+    assert "amuont" in finding.message
+    assert "Did you mean amount?" in finding.message
+
+
+def test_an_action_is_reported_and_is_not_an_error(job, recwarn):
+    report = job(SHAPES["an action in the middle"].replace("COLUMN", "amount"))
+    assert rules(report) == ["action"]
+    report.assert_ok()
+    assert "count()" in str(recwarn.pop(dsc.PartlyCheckedWarning).message)
+
+
+def test_the_finding_names_the_line(job, tmp_path):
+    report = job(
+        """
+        def helper(df):
+            return df.withColumn("double", F.col("amonut") * 2)  # here
+
+        def f(orders: DataFrame):
+            return helper(orders).select("double")
+        """
+    )
+    [finding] = report.findings
+    assert (finding.file, finding.line) == ("jobs.py", line_of(tmp_path, "# here"))
+    with pytest.raises(AssertionError, match=r"jobs\.py:\d+.*\n?.*amonut"):
+        report.assert_ok()
+
+
+# Columns
+
+FINE = {
+    "case": 'orders.select("ORDER_ID", F.col("Amount"))',
+    "struct": 'orders.select("address.city", F.col("address").getField("zip"))',
+    "lambda": 'orders.select(F.transform("tags", lambda t: F.upper(t)).alias("t"))',
+    "explode": 'orders.select("order_id", F.explode("tags").alias("tag")).filter("tag = 1")',
+    "spaces": 'orders.select("`Ship Mode`")',
+    "spaces unquoted": 'orders.select(orders["Ship Mode"])',
+    "original case": "orders.select([c for c in orders.columns if c == 'Ship Mode'])",
+    "attribute": "orders.filter(orders.amount > 1)",
+    "alias like a column": 'orders.alias("amount").select("amount", "amount.order_id")',
+    "alias after filter": 'orders.alias("o").filter("amount > 1").select("o.order_id")',
+    "filter on a column just dropped": 'orders.select("order_id").filter(F.col("amount") > 1)',
+    "sort by a column just dropped": 'orders.select("order_id").orderBy(F.desc("amount"))',
+    "rename of a missing column": 'orders.withColumnRenamed("nope", "x")',
+    "drop of a missing column": 'orders.drop("nope")',
+    "selectExpr": 'orders.selectExpr("*", "amount * 2 AS twice").select("twice", "order_id")',
+    "window": 'orders.withColumn("n", F.row_number().over(Window.partitionBy("customer_id")'
+    '.orderBy(F.desc("amount")))).filter("n = 1").drop("n")',
+    "dropDuplicates": 'orders.dropDuplicates(["customer_id"]).select("amount")',
+    "aggregate": 'orders.groupBy("customer_id").agg(F.sum("amount").alias("s")).select("s")',
+    "aggregate by dict": 'orders.groupBy("customer_id").agg({"amount": "sum"})',
+    "count": 'orders.groupBy("customer_id").count().filter("count > 1")',
+    "rollup": 'orders.rollup("customer_id").agg(F.sum("amount").alias("s")).select("s")',
+    "pivot": 'orders.groupBy("customer_id").pivot("order_id", [1, 2]).agg(F.sum("amount"))',
+    "union": 'orders.unionByName(orders).select("amount")',
+    "subtract": 'orders.subtract(orders).select("amount")',
+    "udf": 'orders.withColumn("x", F.udf(lambda v: v, "string")("amount")).select("x")',
+    "cache": 'orders.cache().persist().unpersist().repartition(4, "amount").select("amount")',
+    "schema": "orders.select([f.name for f in orders.schema.fields])",
+    "dtypes": "orders.select([n for n, t in orders.dtypes if t == 'decimal(18,2)'])"
+    '.select("amount")',
+    "na": 'orders.na.fill({"amount": 0}).dropna(subset=["amount"]).select("amount")',
+    "sample": 'orders.sample(0.1).limit(3).distinct().select("amount")',
+    "spaces after a join": 'orders.join(orders.sparkSession.table("customers"), "customer_id")'
+    '.select("Ship Mode")',
+    "spaces and a star": 'orders.alias("o").select("o.*").select("Ship Mode")',
+    "Spark's name for an aggregate": 'orders.groupBy("customer_id").agg(F.sum("amount"), '
+    'F.count("*"), F.countDistinct("order_id"), F.max(F.col("amount") + 1)).select('
+    '"sum(amount)", "count(1)", "count(DISTINCT order_id)", "max((amount + 1))")',
+    "Spark's name, renamed": 'orders.groupBy("customer_id").agg({"amount": "sum", "*": "count"})'
+    '.withColumnRenamed("sum(amount)", "s").withColumnRenamed("count(1)", "n").select("s", "n")',
+    "Spark's name for an expression": 'orders.select(F.upper("Ship Mode"), F.col("amount") + 1,'
+    ' F.col("order_id").cast("string")).select("upper(Ship Mode)", "(amount + 1)", "order_id")',
+    "Spark's name for exploded": 'orders.select(F.explode("tags")).select("col"), '
+    'orders.select(F.posexplode("tags")).select("pos", "col")',
+    "Spark's name for a group": 'orders.groupBy(F.year("order_date")).count()'
+    '.select("year(order_date)", "count")',
+    "by position and by list": 'orders[orders.amount > 1][["amount", "order_id"]]',
+    "toDF": 'orders.toDF(*[c.lower().replace(" ", "_") for c in orders.columns])'
+    '.select("ship_mode")',
+    "eighty steps": "functools.reduce(lambda d, i: d.withColumn(f'n{i}', F.col('amount') + i), "
+    "range(80), orders).select('n79')",
+    "struct by item": 'orders.select(F.col("address")["zip"].alias("z")).select("z")',
+    "transform": 'orders.transform(lambda d: d.select("amount"))',
+    "hasattr": 'orders.select("amount") if not hasattr(orders, "nope") else None',
+}
+
+
+@pytest.mark.parametrize("case", FINE)
+def test_correct_code_has_no_finding(job, case):
+    report = job(f"def f(orders: DataFrame):\n    return {FINE[case]}\n")
+    assert report.findings == (), str(report)
+
+
+WRONG = {
+    "select": 'orders.select("amuont")',
+    "getitem": 'orders.select(orders["amuont"])',
+    "attribute": "orders.select(orders.amuont)",
+    "filter text": 'orders.filter("amuont > 1")',
+    "groupBy": 'orders.groupBy("amuont").count()',
+    "groupBy, never aggregated": 'orders.groupBy("amuont") and orders',
+    "agg": 'orders.agg(F.sum("amuont"))',
+    "agg by dict": 'orders.groupBy("order_id").agg({"amuont": "sum"})',
+    "orderBy": 'orders.orderBy("amuont")',
+    "window": 'orders.select(F.sum("amount").over(Window.partitionBy("amuont")))',
+    "dropDuplicates": 'orders.dropDuplicates(["amuont"])',
+    "inside a lambda": 'orders.select(F.transform("tags", lambda t: F.concat(t, F.col("amuont"))))',
+    "selectExpr": 'orders.selectExpr("amuont * 2 AS x")',
+    "by alias": 'orders.alias("o").select("o.amuont")',
+    "dropped earlier": 'orders.drop("amount").withColumn("amuont2", F.col("amount"))',
+    "after an aggregate": 'orders.groupBy("order_id").count().filter("amount > 1")',
+    "struct field": 'orders.select("address.amuont")',
+    "struct field by name": 'orders.filter(F.col("address").getField("amuont") == "a")',
+    "of another frame": 'orders.select(orders.sparkSession.table("customers").country)',
+    "after a rename": 'orders.withColumnRenamed("amount", "x").select(orders.amount)',
+    "union of frames with other columns": 'orders.unionByName(orders.drop("amount"))',
+    "join by name": 'orders.join(orders, "amuont")',
+    "partitionBy": 'orders.write.partitionBy("amuont").saveAsTable("t")',
+}
+
+
+@pytest.mark.parametrize("case", WRONG)
+def test_unknown_column(job, case):
+    report = job(f"def f(orders: DataFrame):\n    return {WRONG[case]}\n")
+    assert rules(report) == ["unknown-column"], str(report)
+
+
+def test_a_field_that_cannot_be_checked_is_reported(job):
+    report = job(
+        """
+        def f(orders: DataFrame):
+            return orders.withColumn("s", F.struct("amount")).select("s.nope")
+        """
+    )
+    assert rules(report) == ["unknown"], str(report)
+
+
+def test_functions_and_types_imported_by_name(job):
+    report = job(
+        """
+        from pyspark.sql.functions import broadcast, col, pandas_udf, udf
+        from pyspark.sql.types import LongType, StringType, StructField, StructType
+        import pyspark.sql.functions as again
+        import pyspark.sql.types as types
+
+        @udf(returnType=StringType())
+        def loud(text):
+            return text.upper()
+
+        def f(orders: DataFrame, spark: SparkSession):
+            assert isinstance(orders.schema["order_id"].dataType, types.LongType)
+            made = spark.createDataFrame([(1, "a")], StructType([StructField("k", LongType()),
+                                                                 StructField("v", StringType())]))
+            return made.select(loud("v").alias("v")), broadcast(orders).select(again.col("amount"))
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+def test_a_column_is_not_given_to_the_wrong_frame(job):
+    """Two inputs from one frame, and a condition on a third."""
+    report = job(
+        """
+        def f(orders: DataFrame, customers: DataFrame):
+            a = orders.select(F.col("order_id").alias("i"))
+            b = orders.select(F.col("order_id").alias("k"), "customer_id")
+            pair = a.join(b, a.i == b.k)
+            return pair.join(customers, pair.i == customers.customer_id)
+        """
+    )
+    assert "orders.order_id = customers.customer_id" in report.findings[1].message, str(report)
+
+
+def test_an_unknown_column_that_the_job_swallows_is_still_reported(job):
+    report = job(
+        """
+        def f(orders: DataFrame):
+            try:
+                return orders.select("amuont")
+            except Exception:
+                return orders
+        """
+    )
+    assert rules(report) == ["unknown-column"]
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        'both.select("customer_id")',
+        'both.filter(F.col("customer_id") > 1)',
+        'both.select("*").select("customer_id")',
+        'both.select(both["customer_id"])',
+        'both.groupBy("customer_id").count()',
+    ],
+)
+def test_ambiguous_column(job, use):
+    report = job(
+        f"""
+        def f(orders: DataFrame, customers: DataFrame):
+            both = orders.join(customers, orders.customer_id == customers.customer_id)
+            return {use}
+        """
+    )
+    assert rules(report) == ["ambiguous-column"], str(report)
+
+
+def test_ambiguous_column_in_sql(job):
+    report = job(
+        """
+        def f(spark: SparkSession):
+            return spark.sql("SELECT customer_id FROM orders o JOIN customers c "
+                             "ON o.customer_id = c.customer_id")
+        """
+    )
+    assert rules(report) == ["ambiguous-column"], str(report)
+
+
+def test_a_column_of_both_sides_is_fine_when_qualified_or_joined_by_name(job):
+    report = job(
+        """
+        def f(orders: DataFrame, customers: DataFrame):
+            on = orders.customer_id == customers.customer_id
+            first = orders.join(customers, on).select(orders["customer_id"], "country")
+            second = orders.join(customers, on).drop(customers["customer_id"])
+            third = orders.join(customers, "customer_id").filter("customer_id > 1")
+            return first, second.select("customer_id"), third.select("customer_id")
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+# Tables
+
+UNKNOWN_TABLES = {
+    "table": 'spark.table("ordres")',
+    "read.table": 'spark.read.table("dev.sales.orders")',
+    "path": f'spark.read.format("delta").load("{LAKE}/ordres")',
+    "parquet": 'spark.read.parquet("/tmp/orders")',
+    "sql": 'spark.sql("SELECT * FROM ordres")',
+    "sql subquery": 'spark.sql("SELECT * FROM orders WHERE order_id IN (SELECT x FROM ordres)")',
+}
+
+
+@pytest.mark.parametrize("case", UNKNOWN_TABLES)
+def test_unknown_table(job, case):
+    report = job(f"def f(spark: SparkSession):\n    return {UNKNOWN_TABLES[case]}\n")
+    assert rules(report) == ["unknown-table"], str(report)
+
+
+KNOWN_TABLES = {
+    "alias": 'spark.table("gold.orders_v2")',
+    "case and quotes": 'spark.table("`Main`.sales.ORDERS")',
+    "qualified by its name": 'spark.table("orders").select("orders.amount")',
+    "option path": f'spark.read.option("path", "{LAKE}/orders").load()',
+    "sql path": f'spark.sql("SELECT amount FROM delta.`{LAKE}/orders`")',
+    "sql alias": 'spark.sql("SELECT orders_v2.amount FROM gold.orders_v2")',
+    "sql cte": 'spark.sql("WITH b AS (SELECT amount FROM orders) SELECT amount FROM b")',
+    "sql create view": '(spark.sql("CREATE OR REPLACE TEMP VIEW v AS SELECT amount FROM orders")'
+    ' and None) or spark.table("v").select("amount")',
+    "sql pivot": 'spark.sql("SELECT * FROM (SELECT customer_id, amount, order_id FROM orders) '
+    'PIVOT (sum(amount) FOR order_id IN (1 AS a, 2 AS b))")',
+    "sql qualify": 'spark.sql("SELECT sum(amount) OVER (PARTITION BY customer_id) AS w FROM orders '
+    'QUALIFY w > 1")',
+    "DeltaTable": f'__import__("delta.tables").DeltaTable.forPath(spark, "{LAKE}/orders").toDF()'
+    '.select("amount")',
+    "sql parameter": 'spark.sql("SELECT amount FROM {o} WHERE amount > :x", args={"x": 1},'
+    ' o=spark.table("orders"))',
+}
+
+
+@pytest.mark.parametrize("case", KNOWN_TABLES)
+def test_known_table(job, case):
+    report = job(f"def f(spark: SparkSession):\n    return {KNOWN_TABLES[case]}\n")
+    assert report.findings == (), str(report)
+
+
+def test_a_view_replaced_with_other_columns_is_the_new_view(job):
+    report = job(
+        """
+        def f(orders: DataFrame, spark: SparkSession):
+            orders.select("order_id").createOrReplaceTempView("v")
+            spark.sql("SELECT order_id FROM v")
+            orders.select("amount").createOrReplaceTempView("v")
+            return spark.sql("SELECT amount FROM v")
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+def test_a_table_the_job_wrote_can_be_read_back(job):
+    report = job(
+        """
+        def f(orders: DataFrame, spark: SparkSession):
+            orders.select("amount").write.saveAsTable("staging.amounts")
+            return spark.table("staging.amounts").select("order_id")
+        """
+    )
+    assert rules(report) == ["unknown-column"], str(report)
+
+
+def test_every_kind_of_write_is_recorded(job):
+    report = job(
+        """
+        def f(orders: DataFrame, spark: SparkSession):
+            orders.write.mode("append").insertInto("a")
+            orders.writeTo("b").using("delta").createOrReplace()
+            orders.write.parquet("/lake/c")
+            spark.sql("INSERT INTO d SELECT amount AS x FROM orders")
+            spark.sql("CREATE TABLE e AS SELECT amount AS y FROM orders")
+            spark.read.parquet("/lake/c").select("amount")
+            for name, column in ("a", "amount"), ("b", "amount"), ("d", "x"), ("e", "y"):
+                spark.table(name).select(column)
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+# Joins
+
+DECLARED = {
+    "by name": 'orders.join(customers, "customer_id", "left")',
+    "by list": 'customers.join(orders, ["customer_id"], "right")',
+    "by condition": "orders.join(customers, customers.customer_id == orders.customer_id)",
+    "null-safe": "orders.join(customers, orders.customer_id.eqNullSafe(customers.customer_id))",
+    "with another condition": "orders.join(customers, (orders.customer_id == customers.customer_id)"
+    " & (orders.amount > 5))",
+    "through renames": 'orders.select(F.col("customer_id").alias("c")).filter("c > 1").join('
+    'customers.withColumnRenamed("customer_id", "d"), F.col("c") == F.col("d"))',
+    "through an aggregate": 'orders.groupBy("customer_id").agg(F.sum("amount")).join('
+    'customers, "customer_id")',
+    "through a union": 'orders.union(orders).join(customers, "customer_id")',
+    "after another join": 'items.join(orders, "order_id").join(customers, "customer_id")',
+    "composite": 'parcels.join(items, ["order_id", "line_no"])',
+    "three aliases": 'orders.alias("o").join(customers.alias("c"), F.col("o.customer_id") == '
+    'F.col("c.customer_id")).join(items.alias("i"), F.col("o.order_id") == F.col("i.order_id"))'
+    '.groupBy("c.country").agg(F.sum("i.qty"), F.sum("o.amount"))',
+    "semi": 'orders.join(customers, "customer_id", "left_semi")',
+    "broadcast": 'orders.join(F.broadcast(customers), "customer_id")',
+    "composite by aliases": 'parcels.alias("p").join(items.alias("i"), '
+    '(F.col("p.order_id") == F.col("i.order_id")) & (F.col("p.line_no") == F.col("i.line_no")))',
+}
+FRAMES = "orders: DataFrame, customers: DataFrame, items, parcels: DataFrame"
+
+
+@pytest.mark.parametrize("case", DECLARED)
+def test_declared_join(job, case):
+    report = job(f"def f({FRAMES}):\n    return {DECLARED[case]}\n", items="order_items")
+    assert report.findings == (), str(report)
+    assert report.proven
+
+
+UNDECLARED = {
+    "no relationship": 'parcels.join(orders, "order_id")',
+    "wrong column": "orders.join(customers, orders.order_id == customers.customer_id)",
+    "half a composite key": 'parcels.join(items, "order_id")',
+    "computed column": 'orders.withColumn("customer_id", F.col("customer_id") + 1).join('
+    'customers, "customer_id")',
+    "cast": 'orders.join(customers, orders.customer_id.cast("string") == customers.customer_id)',
+    "or": "orders.join(customers, (orders.customer_id == customers.customer_id)"
+    " | (orders.amount > 5))",
+    "inequality": "orders.join(customers, orders.customer_id > customers.customer_id)",
+    "cross": "orders.crossJoin(customers)",
+    "no condition": "orders.join(customers)",
+    "aggregated": 'orders.agg(F.max("customer_id").alias("customer_id")).join('
+    'customers, "customer_id")',
+    "union of different columns": 'orders.select("customer_id").union(orders.select("order_id"))'
+    '.join(customers, "customer_id")',
+    "never used": 'orders if parcels.join(orders, "order_id") else None',
+}
+
+
+@pytest.mark.parametrize("case", UNDECLARED)
+def test_undeclared_join(job, case):
+    report = job(f"def f({FRAMES}):\n    return {UNDECLARED[case]}\n", items="order_items")
+    assert rules(report) == ["undeclared-join"], str(report)
+    assert not report.ok
+
+
+def test_a_composite_key_split_over_two_instances_is_not_declared(job):
+    report = job(
+        """
+        def f(parcels: DataFrame, items):
+            a = items.select(F.col("order_id").alias("o"), F.col("line_no").alias("x"))
+            b = items.select(F.col("order_id").alias("y"), F.col("line_no").alias("l"))
+            pair = a.crossJoin(b)
+            return pair.join(parcels, (F.col("o") == parcels.order_id)
+                                      & (F.col("l") == parcels.line_no))
+        """,
+        items="order_items",
+    )
+    assert rules(report) == ["undeclared-join"] * 2, str(report)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT 1 AS x FROM orders o, customers c WHERE o.customer_id = c.customer_id", []),
+        ("SELECT 1 AS x FROM orders o, customers c WHERE o.order_id = 1", ["undeclared-join"]),
+        ("SELECT 1 AS x FROM (SELECT customer_id AS k FROM orders) o JOIN customers c "
+         "ON o.k = c.customer_id", []),
+        ("SELECT 1 AS x FROM orders o JOIN (SELECT p.order_id AS k FROM parcels p JOIN orders q "
+         "ON p.order_id = q.order_id) z ON z.k = o.order_id", ["undeclared-join"] * 2),
+        ("SELECT o.order_id, t FROM orders o LATERAL VIEW explode(tags) v AS t", []),
+    ],
+)  # fmt: skip
+def test_joins_in_sql(job, query, expected):
+    report = job(f"def f(spark: SparkSession):\n    return spark.sql({query!r})\n")
+    assert rules(report) == expected, str(report)
+
+
+def test_every_undeclared_join_is_reported_once(job, tmp_path):
+    report = job(
+        """
+        def f(orders: DataFrame, parcels: DataFrame):
+            both = parcels.join(orders, "order_id")  # one
+            both = both.filter("amount > 1").select("order_id").distinct()
+            return both.join(orders, "order_id")  # two
+        """
+    )
+    assert [f.line for f in report.findings] == [
+        line_of(tmp_path, "# one"),
+        line_of(tmp_path, "# two"),
+    ]
+
+
+def test_a_new_relationship_in_memory_is_used(job, tmp_path):
+    source = f"def f({FRAMES}):\n    return {UNDECLARED['no relationship']}\n"
+    assert not job(source, items="order_items").ok
+    contract = dsc.Contract(CONTRACT)
+    contract.relate("parcels.order_id", "orders.order_id")
+    dsc.check("jobs:f", contract, items="order_items").assert_ok()
+
+
+# Binding
+
+
+def test_how_parameters_are_bound(job):
+    report = job(
+        """
+        def f(orders: DataFrame, x, tagged: Annotated[DataFrame, "table:customers"], spark,
+              limit: int, day="2026-01-01", extra: DataFrame | None = None):
+            assert (limit, day, extra) == (3, "2026-01-01", None)
+            return x.select("qty"), tagged.select("country"), spark.table("orders")
+        """,
+        x="order_items",
+        args={"limit": 3},
+    )
+    assert report.findings == (), str(report)
+    assert report.bindings == (
+        "orders <- orders (name)",
+        "x <- order_items (test)",
+        "tagged <- customers (annotation)",
+    )
+
+
+def test_a_mapping_beats_the_name_and_may_be_a_dict(job):
+    source = (
+        'def f(orders: DataFrame, args: DataFrame):\n    return orders.select("country"), args\n'
+    )
+    report = job(source, tables={"orders": "customers", "args": "orders"})
+    assert report.findings == (), str(report)
+
+
+def test_annotations_as_text(job):
+    report = job(
+        """
+        def f(orders: "'DataFrame'", t: "Annotated[DataFrame, 'table:customers']", s: "NotImported" = 1):
+            return orders.select("amount"), t.select("country")
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+NOT_CHECKED = {
+    "unbound frame": ("def f(df: DataFrame):\n    return df\n", {}, "df"),
+    "unbound value": ("def f(orders: DataFrame, day):\n    return orders\n", {}, "day"),
+    "a parameter named like a table, without annotation": (
+        "def f(orders):\n    return orders\n", {}, "orders"),
+    "no such parameter": (
+        "def f(orders: DataFrame):\n    return orders\n", {"ordres": "orders"}, "ordres"),
+    "nothing to check": ("def f(orders: DataFrame):\n    return 1\n", {}, "nothing"),
+    "raises": ("def f(orders: DataFrame):\n    raise KeyError('boom')\n", {}, "boom"),
+    "jvm": ("def f(spark: SparkSession):\n    return spark._jvm.acme.read('x')\n", {}, "readers"),
+    "jvm of the context": (
+        "from pyspark import SparkContext\n"
+        "def f():\n    return SparkContext.getOrCreate()._jvm.acme.read('x')\n", {}, "readers"),
+    "unsupported method": ("def f(orders: DataFrame):\n    return orders.rdd\n", {}, "rdd"),
+    "java, though caught": (
+        "def f(orders: DataFrame, spark):\n    try:\n        spark._jvm.x()\n"
+        "    except Exception:\n        pass\n    return orders\n", {}, "readers"),
+    "sql merge": ("def f(spark: SparkSession):\n    spark.sql('MERGE INTO orders o USING orders p "
+                  "ON o.order_id = p.order_id WHEN MATCHED THEN DELETE')\n", {}, "MERGE"),
+    "bad sql": ("def f(spark: SparkSession):\n    spark.sql('SELEC FROM (')\n", {}, "SQL"),
+    "recursive sql": ("def f(spark: SparkSession):\n    spark.sql('WITH RECURSIVE t AS (SELECT 1 AS n "
+                      "UNION ALL SELECT n + 1 FROM t) SELECT n FROM t')\n", {}, "recursive"),
+    "pivot on data": ("def f(orders: DataFrame):\n    return orders.groupBy('order_id')"
+                      ".pivot('customer_id').count()\n", {}, "pivot"),
+    "a name that Spark makes up": (
+        "def f(orders: DataFrame):\n    return orders.select('nope(amount)')\n", {}, "alias"),
+    "exits": ("import sys\ndef f(orders: DataFrame):\n    sys.exit(0)\n", {}, "SystemExit"),
+    "module fails": ("raise RuntimeError('at import')\ndef f(): pass\n", {}, "at import"),
+    "no such function": ("def g(): pass\n", {}, "f"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", NOT_CHECKED)
+def test_not_checked_is_an_error(job, case):
+    source, options, word = NOT_CHECKED[case]
+    report = job(source, **options)
+    assert rules(report) == ["not-checked"], str(report)
+    assert word in report.findings[0].message
+    assert not report.ok
+
+
+@pytest.mark.parametrize(
+    ("source", "options"),
+    [
+        ('def f(x: Annotated[DataFrame, "table:ordres"]):\n    return x\n', {}),
+        ("def f(x):\n    return x\n", {"x": "ordres"}),
+    ],
+)
+def test_binding_to_a_table_that_is_not_in_the_contract(job, source, options):
+    report = job(source, **options)
+    assert rules(report) == ["unknown-table"], str(report)
+    assert "Did you mean orders?" in report.findings[0].message
+
+
+def test_a_process_that_dies_is_not_a_pass(job):
+    report = job("import os\ndef f(orders: DataFrame):\n    os._exit(0)\n")
+    assert rules(report) == ["not-checked"]
+
+
+def test_what_a_job_prints_does_not_disturb_the_report(job):
+    report = job('def f(orders: DataFrame):\n    print("x" * 100000)\n    return orders\n')
+    assert report.findings == ()
+
+
+# Actions and opaque steps
+
+
+def test_actions_return_something_the_job_can_use(job):
+    report = job(
+        """
+        def f(orders: DataFrame, customers: DataFrame):
+            newest = orders.agg(F.max("order_date").alias("d")).collect()[0]["d"]
+            first = orders.select("amount").first()[0]
+            for row in customers.take(2):
+                row.country
+            orders.show()
+            assert not orders.isEmpty()
+            return orders.filter(F.col("order_date") == newest).filter(F.lit(first) == 1)
+        """
+    )
+    assert set(rules(report)) == {"action"}, str(report)
+    assert len(report.findings) == 4
+
+
+def test_opaque_steps_keep_their_schema_and_are_reported(job):
+    source = """
+        def f(orders: DataFrame, customers: DataFrame):
+            made = orders.groupBy("customer_id").applyInPandas(lambda p: p, "customer_id long, z int")
+            return made.select("COLUMN")
+        """
+    assert rules(job(source.replace("COLUMN", "z"))) == ["unknown"]
+    assert rules(job(source.replace("COLUMN", "amount"))) == ["unknown", "unknown-column"]
+
+
+def test_the_type_of_an_expression_is_not_made_up(job):
+    report = job(
+        """
+        def f(orders: DataFrame):
+            total = orders.agg(F.sum("amount").alias("s"))
+            assert dict(total.dtypes)["s"] == "unknown"
+            return total
+        """
+    )
+    assert rules(report) == ["unknown"], str(report)
+
+
+# Entry points
+
+READERS = """\
+[tool.dazsqlcheck.readers]
+"acme.lake.read_table" = "{0}"
+"acme.lake.Client.read" = "{name}"
+"acme.lake.latest_orders" = "orders"
+"acme.lake.read_dataset" = "resolvers:resolve"
+"""
+
+
+def test_entry_points_of_a_library_that_is_not_installed(job, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
+    (tmp_path / "resolvers.py").write_text("def resolve(zone, what):\n    return what\n")
+    report = job(
+        """
+        from acme.lake import Client, latest_orders, read_dataset, read_table
+        import acme.lake
+
+        def f():
+            a = read_table("customers").select("country")
+            b = Client("prod").read(name="order_items").select("qty")
+            c = latest_orders().select("amount")
+            d = read_dataset("gold", what="gold.orders_v2").select("amount")
+            return a, b, c, d, acme.lake.read_table("ordres")
+        """
+    )
+    assert rules(report) == ["unknown-table"], str(report)
+    assert "ordres" in report.findings[0].message
+
+
+def test_entry_points_take_argument_names_from_the_library(job, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(READERS.replace('"{0}"', '"{name}"'))
+    (tmp_path / "acme").mkdir()
+    (tmp_path / "acme" / "__init__.py").write_text("VERSION = 1\n")
+    (tmp_path / "acme" / "lake.py").write_text(
+        "def read_table(zone, name='orders'):\n    raise RuntimeError('needs a JVM')\n"
+        "class Client:\n    def read(self, name):\n        raise RuntimeError\n"
+    )
+    report = job(
+        """
+        from acme import VERSION
+        from acme.lake import Client, read_table
+
+        def f():
+            return (read_table("gold").select("amount"), read_table("gold", "customers").select("country"),
+                    Client().read("order_items").select("qty"))
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+# A table's name and its location need have nothing in common.
+
+LOCATIONS = ["abfss://sales@examplelake.dfs.core.windows.net/a/b-1", "dbfs:/a/b-1", "/mnt/a/b-1"]
+
+
+@pytest.fixture(params=LOCATIONS)
+def location(request, monkeypatch):
+    """Store orders at a path that does not say so."""
+    text = CONTRACT.replace(
+        "- {property: aliases, value: [gold.orders_v2]}",
+        f'- {{property: location, value: "{request.param}"}}',
+    )
+    assert text != CONTRACT
+    monkeypatch.setattr(f"{__name__}.CONTRACT", text)
+    return request.param
+
+
+@pytest.mark.parametrize("column, found", [("amount", []), ("amuont", ["unknown-column"])])
+@pytest.mark.parametrize(
+    "read",
+    ["spark.read.format('delta').load(path)", "spark.sql(f'select * from delta.`{path}`')"],
+)
+def test_a_location_that_does_not_name_its_table(location, job, read, column, found):
+    report = job(
+        f"""
+        def f(spark: SparkSession):
+            path = "{location}/"
+            return {read}.select("{column}")
+        """
+    )
+    assert rules(report) == found, str(report)
+
+
+@pytest.mark.parametrize("how", ["position", "name", "function"])
+def test_an_entry_point_that_returns_a_location(location, job, tmp_path, how):
+    folder = location.removesuffix("b-1")
+    value = {
+        "position": folder + "{0}",
+        "name": folder + "{key}",
+        "function": "resolvers:resolve",
+    }[how]
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.dazsqlcheck.readers]\n"lakelib.read" = "{value}"\n'
+    )
+    (tmp_path / "resolvers.py").write_text(f"def resolve(key):\n    return '{folder}' + key\n")
+    (tmp_path / "lakelib.py").write_text("def read(key):\n    raise RuntimeError\n")
+    source = """
+        from lakelib import read
+
+        def f():
+            return read("KEY").select("amount")
+        """
+    report = job(source.replace("KEY", "b-1"))
+    assert report.findings == (), str(report)
+    report = job(source.replace("KEY", "b-2"))
+    assert rules(report) == ["unknown-table"], str(report)
+    assert f"stored at {folder}b-2" in report.findings[0].message
+
+
+def test_using_more_of_a_replaced_library_than_declared(job, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(READERS, encoding="utf-8")
+    report = job("from acme.lake import write_table\ndef f():\n    pass\n")
+    assert rules(report) == ["not-checked"]
+    assert "acme.lake.write_table" in report.findings[0].message
+    assert "readers" in report.findings[0].message
+
+
+# Allowing a finding
+
+
+def test_an_undeclared_join_is_allowed_with_a_reason(job):
+    source = 'def f(orders: DataFrame, parcels: DataFrame):\n    return parcels.join(orders, "order_id")\n'
+    report = job(source, allow={"undeclared-join": "parcels has no key yet"})
+    report.assert_ok()
+    assert [f.severity for f in report.findings] == ["allowed"]
+    assert "parcels has no key yet" in str(report)
+
+
+def test_an_allowance_that_matches_nothing_is_reported(job, recwarn):
+    report = job("def f(orders: DataFrame):\n    return orders\n", allow={"undeclared-join": "old"})
+    assert rules(report) == ["unused-allow"]
+    report.assert_ok()
+
+
+@pytest.mark.parametrize(
+    "allow", [{"unknown-column": "x"}, {"nope": "x"}, {"undeclared-join": " "}]
+)
+def test_what_cannot_be_allowed(contract, allow):
+    with pytest.raises(ValueError, match="allow"):
+        dsc.check("jobs:f", contract, allow=allow)
+
+
+# Calling check
+
+
+def test_a_function_imported_with_real_pyspark(job, tmp_path, monkeypatch, contract):
+    pytest.importorskip("pyspark")
+    assert not job('def f(orders: DataFrame):\n    return orders.select("amuont")\n').ok
+    import importlib
+
+    monkeypatch.delitem(__import__("sys").modules, "jobs", raising=False)
+    jobs = importlib.import_module("jobs")
+    try:
+        assert "sqlframe" not in jobs.DataFrame.__module__
+        assert rules(dsc.check(jobs.f, contract)) == ["unknown-column"]
+    finally:
+        del __import__("sys").modules["jobs"]
+
+
+@pytest.mark.parametrize("target", [lambda x: x, "jobs.f", len, 3])
+def test_functions_that_cannot_be_checked(contract, target):
+    with pytest.raises((TypeError, ValueError)):
+        dsc.check(target, contract)
+
+
+def test_later_options_are_refused_and_not_taken_for_parameters(contract):
+    with pytest.raises(TypeError, match="returns"):
+        dsc.check("jobs:f", contract, returns="orders")
+
+
+def test_nothing_reads_storage_or_starts_java(job, monkeypatch):
+    monkeypatch.setenv("JAVA_HOME", "/nonexistent")
+    monkeypatch.setenv("PATH", "")
+    assert job(SHAPES["session in, reads inside"].replace("COLUMN", "amount")).ok

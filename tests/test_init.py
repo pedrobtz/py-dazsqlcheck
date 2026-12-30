@@ -204,6 +204,13 @@ def test_names():
             name_tables([path])
 
 
+def test_names_given_with_their_paths(tmp_path):
+    path = str(tmp_path / "a" / "b-1")
+    replace_table(tmp_path / "a" / "b-1", [Field("x", "long")])
+    contract, _ = init_contract({"orders": path}, tmp_path / "shop.odcs.yaml")
+    assert contract.find_location(path).name == "orders"
+
+
 def test_suggestions_run_as_written(lake, tmp_path):
     contract, _ = init_contract(paths(lake), tmp_path / "shop.odcs.yaml")
     calls = suggest(contract)

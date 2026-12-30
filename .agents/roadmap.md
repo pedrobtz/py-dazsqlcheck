@@ -25,8 +25,8 @@ One pull request each.
 | --- | --- | --- | --- |
 | 0 | Package structure and CI | | Done |
 | 1 | Contract: read, edit and save ODCS; `init` from Delta table paths | §4, §9.2, §10 | Done |
-| 2 | `check()` in pytest: function shapes, entry points, unknown columns and tables, undeclared joins | §5, §6 | Next |
-| Trial | Run on real functions; compare with `querygate-spark`; `init` against `abfss://`. Decide whether to continue | §14, Q1 | |
+| 2 | `check()` in pytest: function shapes, entry points, unknown columns and tables, undeclared joins | §5, §6 | Done |
+| Trial | Run on real functions; compare with `querygate-spark`; `init` against `abfss://`. Decide whether to continue | §14, Q1 | Next |
 | 3 | Key propagation, with its reference interpreter and mutants | §7, §12 | |
 | 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | |
 | 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | |

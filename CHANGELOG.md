@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `check()` runs a PySpark function on empty stand-ins for its tables, without Spark or
+  Java, and reports unknown and ambiguous columns, unknown tables and joins that follow no
+  declared relationship. `Report.assert_ok()` fails the test.
+- A pytest plugin fails a test that makes a report and never looks at it.
+- `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries
+  that return a stored table, by its name or its location.
+- Contracts know a table by its physical name, its `aliases` and its Databricks name too.
+  Two tables with one name are refused.
 - `dazsqlcheck init` and `init_contract()` copy the schemas of Delta tables into an ODCS
   contract, or bring one up to date. They read the Delta logs and no rows.
 - `load_contract()` and `Contract` read a contract, add keys and relationships, and save it.
