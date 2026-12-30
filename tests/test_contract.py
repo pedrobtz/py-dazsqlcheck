@@ -317,3 +317,53 @@ def test_not_null_in_the_store_is_added_to_the_contract():
     changes = contract.put_table("t", "/t", [Column("a", "int", nullable=False)])
     assert changes == ["t.a: now required"]
     assert contract.tables["t"].columns == (Column("a", "int", nullable=False),)
+
+
+NAMES = (
+    HEAD
+    + """\
+servers:
+  - {server: dbx, type: databricks, catalog: main, schema: sales}
+schema:
+  - name: orders
+    physicalName: orders_v2
+    customProperties:
+      - {property: aliases, value: [gold.orders]}
+  - name: customers
+    customProperties:
+      - {property: aliases, value: crm}
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [
+        ("orders", "orders"),
+        ("ORDERS", "orders"),
+        ("orders_v2", "orders"),
+        ("gold.orders", "orders"),
+        ("`gold`.`orders`", "orders"),
+        ("main.sales.orders_v2", "orders"),
+        ("sales.customers", "customers"),
+        ("crm", "customers"),
+        ("dev.sales.customers", None),
+        ("silver.orders", None),
+    ],
+)
+def test_the_names_a_table_is_known_by(name, table):
+    found = Contract(NAMES).find_table(name)
+    assert (found.name if found else None) == table
+
+
+def test_a_name_that_two_tables_claim_is_refused():
+    with pytest.raises(ContractError, match=r"orders.*customers|customers.*orders"):
+        Contract(NAMES.replace("value: crm", "value: gold.orders"))
+
+
+@pytest.mark.parametrize("path", ["abfss://c@a/x/orders", "abfss://c@a/x/orders/"])
+def test_a_table_is_found_by_its_location(path):
+    text = NAMES.replace("type: databricks", "type: azure, location: 'abfss://c@a/x/{model}/'")
+    contract = Contract(text)
+    assert contract.find_location(path).name == "orders"
+    assert contract.find_location("abfss://c@a/x/nope") is None

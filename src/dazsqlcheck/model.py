@@ -1,5 +1,6 @@
 """What a contract says about its tables, without the file format it came in."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -26,12 +27,13 @@ class Key:
 
 @dataclass(frozen=True)
 class Table:
-    """A table, with every storage location it is known by."""
+    """A table, with every storage location and other name it is known by."""
 
     name: str
     columns: tuple[Column, ...]
     keys: tuple[Key, ...] = ()
     locations: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
 
     def column(self, name: str) -> Column | None:
         """Return the column of this name, or None."""
@@ -57,3 +59,18 @@ class Relationship:
             for a, b in zip(self.columns, self.to_columns, strict=True)
         )
         return ", ".join(pairs)
+
+
+def find_table(tables: Iterable[Table], name: str) -> Table | None:
+    """Find a table by its name or an alias, as Spark would: without regard to case."""
+    wanted = name.replace("`", "").lower()
+    return next(
+        (t for t in tables if wanted in (n.lower() for n in (t.name, *t.aliases))),
+        None,
+    )
+
+
+def find_location(tables: Iterable[Table], path: str) -> Table | None:
+    """Find the table stored at a path."""
+    wanted = path.rstrip("/")
+    return next((t for t in tables if wanted in (p.rstrip("/") for p in t.locations)), None)

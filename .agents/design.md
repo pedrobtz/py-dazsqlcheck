@@ -22,7 +22,7 @@
   tag `v3.2.0`, with the example of §3 validated against its JSON schema;
   the sources of §18, read by three research passes and spot-checked.
   §1.2 says how each kind of claim is marked. The prototype was throwaway
-  and is not kept. Nothing of `dazsqlcheck` has been built.
+  and is not kept. [roadmap.md](roadmap.md) says what has been built since.
 
 ## 1. What dazsqlcheck is
 
@@ -454,6 +454,16 @@ the result must match.
 The mapping may be given as `tables={...}` instead of keywords, which a
 parameter called `args`, `allow`, `returns` or `writes` needs.
 
+Added on 2026-12-30, in Stage 2:
+
+- `check()` also takes `"jobs:build_revenue"`, the form the configuration
+  uses. Importing the function in the test needs every library its module
+  imports, and §5.1 says that CI may lack one.
+- An unannotated parameter called `spark` receives the session, because no
+  annotation is required (§5.3).
+- `returns=` and `writes=` are refused until Stage 5 builds them, so that
+  they are not taken for parameters meanwhile.
+
 There is no decorator (D24). Checks run in CI and never in the job, so
 production code has no reason to import `dazsqlcheck`. What a
 decorator would carry lives in a test, which only CI runs:
@@ -472,7 +482,10 @@ def test_build_revenue():
 
 `check()` only returns a report. `assert_ok()` fails the test and prints
 the findings. Under pytest, a report that is never asserted is itself a
-failure, so that forgetting the last line cannot pass.
+failure, so that forgetting the last line cannot pass. A plugin installed
+with the package does this (2026-12-30); reading `ok` or `findings` counts as
+looking. When only warnings are left, `assert_ok()` passes and issues a Python
+warning, which pytest shows: part of the function was not checked.
 
 ### 5.1 Entry points: tables read by other libraries
 
@@ -524,8 +537,11 @@ stays the recommended style.
 Measured on 2026-12-29 with sqlframe 4.13.4 and no JVM: a job that
 imports `read_table` and a `Client` class from a library which itself
 fails to import was traced through hand-written stand-ins. The join and
-aggregate came back as a plan, and a misspelled column was caught. The
-configuration above is not built.
+aggregate came back as a plan, and a misspelled column was caught.
+
+Built in Stage 2 (2026-12-30). The part of a path that starts with a capital
+is a class, and what stands before it is the module. The library's own
+signature is looked up only when a value names an argument that needs it.
 
 ### 5.2 Function signatures and chains
 
@@ -748,10 +764,25 @@ The plan IR (§6.6) keeps the third and fourth routes open.
   nothing else: a UDF's output is never part of a key. `mapInPandas`
   and `applyInPandas` make the whole result unknown, with the declared
   schema.
+  Changed on 2026-12-30, in Stage 2: the values are fixed, not configured.
+  `count()` is 1, and `collect()` and `first()` give one row of NULLs. Nobody
+  has asked for others yet.
 - **Strictness.** Unknown attributes and unsupported methods raise.
   Ambiguous column references are an error, as in Spark. SQLFrame's
   function nodes are normalised in the tree, not through text.
 - **Source lines** are stamped on each step.
+
+Built in Stage 2 (2026-12-30), on SQLFrame's standalone session, which needs
+no DuckDB. Tracing stops at the first unknown or ambiguous column, as Spark
+would. What SQLFrame 4.13.5 does otherwise than Spark, and the layer corrects:
+
+- a column named like a DataFrame's alias is replaced by an internal name;
+- after a join of two DataFrames made from one, `df["x"]` of any third is taken
+  for the left one's, so a wrong join could look declared;
+- an expression without an alias is not named as Spark names it,
+  `sum(amount)`; a column so named cannot be renamed, silently;
+- `o.*` quotes a name with a space twice, and a filter cannot use a column that
+  the `select` before it dropped.
 
 ### 6.5 Consent to run code
 
@@ -959,17 +990,21 @@ Errors:
 - `fan-out`: a duplicate-sensitive aggregate reads a repeated instance.
 - `output-key`, `output-schema`: a declared output key is not proven,
   or declared columns differ.
+- `undeclared-join`: a join's equalities follow no declared relationship, or
+  only part of a composite one. A warning until 2026-12-30: Stage 2 has to fail
+  on it, and nothing unproven may pass (D13).
+- `not-checked`: the function could not be bound or traced, or produced
+  nothing to check. Also an error since 2026-12-30, for `check()`: a test that
+  checks nothing must not pass. For candidates that the command line finds by
+  itself it stays a warning.
 
 Warnings:
 
-- `undeclared-join`: a join's equalities follow no declared
-  relationship, or only part of a composite one.
 - `row-loss`: an inner join on a nullable foreign key, or a left join
   undone by a filter.
 - `unknown`: an opaque step, a `union` or an unsupported method stopped
   a proof that no later check needed.
-- `not-checked`: a candidate could not be bound or traced, or it called
-  an action.
+- `action`: the function called an action and got a made-up value.
 - `unused-allow`: a suppression matched nothing.
 
 Notes: `bound-by-name`, `orphans-possible`, `write`, `action`.
@@ -1089,7 +1124,11 @@ ordering, timestamps and integer division.
 A finding is allowed by rule name with a reason: in `check()`, in the
 configuration, or on the line, as
 `# dazsqlcheck: allow[many-to-many] one row per pair is intended`.
-A reason is required. An allowance that matches nothing is reported, so
+A reason is required. `check(allow=...)` was built in Stage 2, for
+`undeclared-join`, `action` and `unknown` only (2026-12-30): the other rules
+stop the trace, so allowing one would pass code that was never seen. It covers
+every finding of the rule in the function; a single line waits for Stage 7. An
+allowance that matches nothing is reported, so
 none outlives its cause. `--baseline` records today's findings for a
 codebase adopting the tool, and later runs fail only on new ones.
 

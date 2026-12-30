@@ -5,8 +5,8 @@
 Checks the queries your PySpark functions build, in CI, without Spark, Java or
 access to the data.
 
-> **Early days.** Step 1 below works. Steps 2 and 3, the checks themselves, are not
-> built yet, and nothing is on PyPI.
+> **Early days.** Unknown columns, unknown tables and undeclared joins are found.
+> Many-to-many joins and sums that count a row twice are not yet, and nothing is on PyPI.
 
 A wrong join in PySpark rarely fails. It returns plausible numbers. dazsqlcheck
 is meant to catch that when the code changes:
@@ -49,6 +49,51 @@ contract.save()
 A relationship to a column that does not exist, has another type or is no key raises an
 error. Run `init` again when a table changes: it updates the columns and keeps the rest.
 The file holds storage account names and table structures, so mind where you publish it.
+
+## Check a function
+
+Say in a test which table each DataFrame is. The function stays as it is:
+
+```python
+import dazsqlcheck as dsc
+from jobs import build_revenue
+
+contract = dsc.load_contract("contracts/sales.odcs.yaml")
+
+
+def test_build_revenue():
+    dsc.check(build_revenue, contract, items="order_items").assert_ok()
+```
+
+`orders: DataFrame` needs no mention when the contract has a table `orders`. Other
+parameters get values through `args={...}`. The function may also open tables itself, use
+`spark.sql`, or write its result. It really runs, in a process of its own; only Spark is
+replaced.
+
+```text
+jobs:build_revenue
+  bound   orders <- orders (name)
+  bound   items <- order_items (test)
+  error   undeclared-join  jobs.py:14
+          no declared relationship covers orders.customer_id = order_items.order_id
+          declared between them: order_items.order_id -> orders.order_id
+```
+
+A join you mean to keep is allowed with a reason:
+`allow={"undeclared-join": "parcels has no key yet"}`.
+
+If `jobs` imports a library that CI does not have, pass `"jobs:build_revenue"` as text, and
+name the library's functions that open tables in `pyproject.toml`:
+
+```toml
+[tool.dazsqlcheck.readers]
+"acme.lake.read_table" = "{0}"         # its first argument is the table's name
+"acme.lake.latest_orders" = "orders"
+```
+
+What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are
+errors, and code behind `count()` or `collect()` gives a warning, because it ran with a
+made-up value.
 
 ## Development
 
