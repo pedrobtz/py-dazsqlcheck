@@ -1036,12 +1036,14 @@ contract.save()
 ```
 
 `relate` raises if a column is missing, the types differ or the target
-is not a key. Saving keeps comments, order and unknown fields, so hand
+is not a key. Types differ when they are of different families: an `int`
+may refer to a `bigint`, a `string` may not (2026-12-30). Saving keeps comments, order and unknown fields, so hand
 edits and code edits mix. That needs `ruamel.yaml`; PyYAML drops
 comments. Measured on 2026-12-30: three local Delta tables became one
 file, a scripted edit added keys and relationships and changed nothing
 else, comment included, and the result validates against the v3.2.0
-schema. The `Contract` class itself is not built.
+schema. The `Contract` class was built in Stage 1. A primary key is strict
+(§7.1) even where `required` is not written.
 
 ### 9.3 pytest
 
@@ -1137,6 +1139,12 @@ Delta logs and no rows: steps 1, 2 and 5, with the candidates of step 2
 written as YAML comments for the user to complete by hand. `--test-keys`
 adds steps 3 and 4, which scan data.
 
+Changed on 2026-12-30, in Stage 1: the candidates are printed as calls to
+`set_key` and `relate`, not written as YAML comments. A comment would stay in
+the file after it was acted on, and the calls can be pasted and run. A key is
+suggested whether or not its column is NOT NULL, because most Delta tables
+leave every column nullable.
+
 1. **Schema from Delta logs**, through `deltalake` (delta-rs), with no
    Spark. A research pass ran deltalake 1.7.0 locally:
    `DeltaTable(path).schema().to_json()` was byte-identical to the
@@ -1165,9 +1173,10 @@ including columns the library adds, so it is the better source whenever
 §5.1 applies. It needs Spark and access, which a developer has and CI
 does not. Conjecture; not tried.
 
-Run again later, `init` proposes a diff for new columns and changed
-types and leaves hand edits alone. A key or relationship whose column
-has gone is reported, not dropped. `init --diff` only compares, and
+Run again later, `init` updates new, changed and removed columns and
+leaves hand edits alone. A key or relationship whose column has gone is an
+error, and nothing is written. `required` is added when the store says NOT
+NULL and never removed, since a person may have added it. `init --diff` only compares, and
 exits non-zero on a difference. It needs the store, so it belongs in a
 scheduled job with access or on a developer's machine: CI cannot see
 that the committed contract has gone stale. `verify` repeats step 3 for the

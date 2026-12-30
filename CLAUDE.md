@@ -30,6 +30,13 @@ uv build --clear         # sdist and wheel into dist/
 the label `full-ci` adds full. A change to how tests run on every project
 belongs in `py-actions`, not here.
 
+## Code
+
+- `contract.py`: the ODCS file and its edits. `model.py`: what the rest of the
+  package sees of it. `yamlfile.py`: text in and out without disturbing layout.
+- `delta.py`: the only module that touches storage. `init.py`: `init` and its
+  guesses. `types.py`: Spark type names.
+
 ## Rules
 
 - Production code never imports this package in 0.1.0 (design D10).
