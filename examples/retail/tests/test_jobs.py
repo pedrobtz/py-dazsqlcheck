@@ -38,7 +38,7 @@ JOBS = {
             }
         }
     },
-    "customers:refresh_customer_summary": {"args": {"full": True}},
+    "customers:refresh_customer_summary": {},
     "customers:duplicate_accounts": {
         "allow": {
             "undeclared-join": {
@@ -84,6 +84,7 @@ def test_job(job):
     dsc.check(f"retail.{job}", CONTRACT, **JOBS[job]).assert_ok()
 
 
-def test_merge_is_not_checked_yet():
-    report = dsc.check("retail.customers:refresh_customer_summary", CONTRACT)
-    assert [finding.rule for finding in report.findings] == ["not-checked"]
+def test_the_summary_written_in_full():
+    # Each call follows one path through the job. The other is the default, checked above.
+    job = "retail.customers:refresh_customer_summary"
+    dsc.check(job, CONTRACT, args={"full": True}).assert_ok()

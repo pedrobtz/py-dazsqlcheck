@@ -12,6 +12,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn
@@ -56,6 +57,7 @@ _SELECT = Operation.SELECT
 _LIBRARIES = tuple(
     str(Path(module.__file__ or "").parent) for module in (sqlframe, sqlglot, sys.modules[__name__])
 )
+Place = tuple[str | None, int | None]  # a file and a line
 _DIGIT = re.compile(r"\d\w*")
 _MADE_UP = re.compile(r"\w+__\w*__")  # SQLFrame's names: sum__amount__
 _WORD = re.compile(r"[a-z_][a-z0-9_]*")
@@ -130,8 +132,10 @@ class Recorder:
         self.plans = Plans(self._join, self._opaque_field)
         self.views: dict[str, str] = {}  # temporary views and tables written, by name
         self.stored: dict[str, str] = {}  # name inside the plan, by name in the contract
+        self.waiting: list[Merge] = []  # merges that are not executed yet
         self.busy = False
-        self._place: tuple[str | None, int | None] = (None, None)
+        self._place: Place = (None, None)
+        self._at: Place | None = None
         for number, table in enumerate(tables):
             self.stored[table.name] = name = f"dazsqlcheck_{number}"
             self.plans.sources[name] = Relation(
@@ -141,14 +145,24 @@ class Recorder:
     @contextmanager
     def step(self) -> Iterator[None]:
         """One call by the user's code. SQLFrame's calls to itself are not steps."""
-        self.busy, self._place = True, place()
+        self.busy, self._place = True, self._at or place()
         try:
             yield
         finally:
             self.busy = False
 
+    @contextmanager
+    def at(self, where: Place) -> Iterator[None]:
+        """Take the calls made here for the user's, made at an earlier line."""
+        before = self.busy, self._place, self._at
+        self.busy, self._at = False, where
+        try:
+            yield
+        finally:
+            self.busy, self._place, self._at = before
+
     def add(self, rule: str, severity: str, message: str, about: str | None = None) -> Finding:
-        file, line = self._place if self.busy else place()
+        file, line = self._place if self.busy else self._at or place()
         finding = Finding(rule, severity, message, file, line, about=about)
         # A loop repeats itself, and each later step holds the unknown fields of this one.
         known = [f for f in self.findings if (f.rule, f.message) == (rule, message)]
@@ -284,7 +298,7 @@ def did_you_mean(name: str, names: Iterable[str]) -> str:
     return f". Did you mean {close[0]}?" if close else ""
 
 
-def place() -> tuple[str | None, int | None]:
+def place() -> Place:
     """The nearest line of the user's code."""
     frame = sys._getframe(1)
     while frame is not None:
@@ -378,6 +392,10 @@ def _fix_aliases() -> None:
                 return  # in `o.address.city` only `o` can be an alias
         elif isinstance(parent, exp.Alias | exp.Lambda):
             return
+        for step in context.ctes:
+            step.args.setdefault("sequence_id", "")  # steps written in SQL have none
+        # Never drop the `d` of `d.x`: that would let x be a column of another input.
+        options["remove_identifier_if_possible"] = False
         original(session, context, id, **options)
 
     _normalize.replace_alias_name_with_cte_name = replace
@@ -401,6 +419,7 @@ def _fix_branches() -> None:
             if len(inputs) == 1:
                 _normalize._set_alias_name(id, inputs[0].alias_or_name)
                 return
+        options["remove_identifier_if_possible"] = False  # as for aliases
         original(session, context, id, **options)
 
     _normalize.replace_branch_and_sequence_ids_with_cte_name = replace
@@ -1119,6 +1138,204 @@ class WriterV2(Strict):
     create = replace = createOrReplace = overwrite = overwritePartitions = append
 
 
+# MERGE
+
+BOTH, SOURCE, TARGET = "both", "source", "target"
+EVOLUTION = "spark.databricks.delta.schema.autoMerge.enabled"
+
+
+@dataclass(frozen=True)
+class Clause:
+    """One WHEN of a merge. ``values`` is None for a DELETE, and "*" for all columns."""
+
+    kind: str
+    row: str  # which side has a row, and so which columns the clause may use
+    condition: Any
+    values: Any
+    place: Place
+
+
+class Merge(Strict):
+    """What ``DeltaTable.merge()`` returns, and MERGE in SQL.
+
+    The condition is a join of the source with the target, and a clause a select from it. All of
+    it is looked at when the merge is executed, as Delta does.
+    """
+
+    _owner = "DeltaMergeBuilder"
+
+    def __init__(self, recorder: Recorder, target: Any, source: Any, condition: Any) -> None:
+        super().__init__(recorder)
+        self._target, self._source, self._condition = target, source, condition
+        self._clauses: list[Clause] = []
+        self._evolves = False
+        self._place = place()
+        recorder.waiting.append(self)
+
+    def _when(self, kind: str, row: str, condition: Any, values: Any = None) -> "Merge":
+        self._clauses.append(Clause(kind, row, condition, values, place()))
+        return self
+
+    def whenMatchedUpdate(self, condition: Any = None, set: Any = None) -> "Merge":
+        return self._when("UPDATE", BOTH, condition, _given("set", set))
+
+    def whenMatchedUpdateAll(self, condition: Any = None) -> "Merge":
+        return self._when("UPDATE", BOTH, condition, "*")
+
+    def whenMatchedDelete(self, condition: Any = None) -> "Merge":
+        return self._when("DELETE", BOTH, condition)
+
+    def whenNotMatchedInsert(self, condition: Any = None, values: Any = None) -> "Merge":
+        return self._when("INSERT", SOURCE, condition, _given("values", values))
+
+    def whenNotMatchedInsertAll(self, condition: Any = None) -> "Merge":
+        return self._when("INSERT", SOURCE, condition, "*")
+
+    def whenNotMatchedBySourceUpdate(self, condition: Any = None, set: Any = None) -> "Merge":
+        return self._when("UPDATE", TARGET, condition, _given("set", set))
+
+    def whenNotMatchedBySourceDelete(self, condition: Any = None) -> "Merge":
+        return self._when("DELETE", TARGET, condition)
+
+    def withSchemaEvolution(self) -> "Merge":
+        self._evolves = True
+        return self
+
+    def execute(self) -> Any:
+        recorder, session = self._recorder, self._target.session
+        recorder.waiting.remove(self)
+        with recorder.at(self._place):
+            if not self._clauses:
+                recorder.fail("not-checked", "a merge needs at least one WHEN clause")
+            both = self._target.join(self._source, _expression(self._condition))
+        if str(session.conf.get(EVOLUTION)).lower() == "true":
+            self._evolves = True
+        for clause in self._clauses:
+            with recorder.at(clause.place):
+                self._check(clause, {BOTH: both, SOURCE: self._source, TARGET: self._target})
+        recorder.outputs += 1
+        rows = ("affected", "updated", "deleted", "inserted")
+        return session.createDataFrame([], ", ".join(f"num_{r}_rows bigint" for r in rows))
+
+    def _check(self, clause: Clause, frames: dict[str, Any]) -> None:
+        used = [] if clause.condition is None else [_expression(clause.condition)]
+        if clause.values == "*":
+            self._check_all(clause)
+        elif clause.values is not None:
+            for name in clause.values:
+                self._check_target(clause, name)
+            used += map(_expression, clause.values.values())
+        if clause.row != BOTH:
+            other = {name.lower() for name in _aliased(frames[BOTH])}
+            other -= {name.lower() for name in _aliased(frames[clause.row])}
+            for column in _references(used):
+                if column.table.lower() in other:
+                    self._recorder.fail(
+                        "unknown-column",
+                        f"no column {column.table}.{column.name} here: this clause is for rows "
+                        f"that only the {clause.row} has",
+                    )
+        if used:
+            frames[clause.row].select(*used)
+
+    def _check_all(self, clause: Clause) -> None:
+        """`UPDATE SET *` and `INSERT *` take each column of the target from the source."""
+        present = [name.lower() for name in self._source.columns]
+        for name in self._target.columns:
+            if present.count(name.lower()) > 1:
+                self._recorder.unresolved(name, self._source.columns, True)
+            if name.lower() not in present and not self._evolves:
+                self._recorder.fail(
+                    "unknown-column",
+                    f"no column {name} in the source, and {clause.kind} of all columns takes each "
+                    "column of the target from it, unless the schema may evolve",
+                )
+
+    def _check_target(self, clause: Clause, name: str) -> None:
+        """The column that a clause sets."""
+        column = _expression(name)
+        # Read before the select, which replaces an alias by the name of a step.
+        value = column.expression
+        path = [p.name.lower() for p in value.parts] if isinstance(value, exp.Column) else []
+        if self._evolves and path:
+            own, new = ([n.lower() for n in f.columns] for f in (self._target, self._source))
+            if path[0] not in own and path[0] in new:
+                self._source.select(column)  # Delta adds what the source has
+                return
+        self._target.select(column)
+        if path and path[0] in _aliased(self._target):
+            path = path[1:]
+        if clause.kind == "INSERT" and len(path) != 1:
+            self._recorder.fail("not-checked", f"INSERT cannot set a field alone: {name}")
+
+
+def _given(argument: str, values: Any) -> Any:
+    """Refuse what Delta refuses."""
+    if values is None:
+        raise ValueError(f"{argument} cannot be None")
+    for name, value in values.items():
+        if not isinstance(value, str | Column):
+            raise TypeError(f"the value of {name} must be a Column or an expression as text")
+    return values
+
+
+def _expression(value: Any) -> Any:
+    return F.expr(value) if isinstance(value, str) else value
+
+
+def _merge_sql(recorder: Recorder, original: Any, session: Any, merge: exp.Merge) -> Any:
+    def frame(side: exp.Expression) -> Any:
+        query = exp.select("*").from_(side.copy())
+        if side is not merge.this and (steps := merge.args.get("with_")):
+            query.set("with_", steps.copy())
+        found, name = _run_sql(recorder, original, session, query), side.alias_or_name.lower()
+        return found.alias(name) if _WORD.fullmatch(name) else found
+
+    def text(value: exp.Expression) -> str:
+        for column in value.find_all(exp.Column):
+            if column.args.get("db") and column.table.lower() in names:
+                column.set("db", None)  # catalog.schema.table.column
+                column.set("catalog", None)
+        return value.sql("spark")
+
+    sides = merge.this, merge.args["using"]
+    steps = merge.args.get("with_")
+    named = [step.alias.lower() for step in steps.expressions] if steps else []
+    if not merge.this.db and merge.this.name.lower() in named:
+        recorder.fail("not-checked", f"MERGE cannot write to {merge.this.name}, a WITH query")
+    names = {side.alias_or_name.lower() for side in sides}
+    made = Merge(recorder, *map(frame, sides), text(merge.args["on"]))
+    made._evolves = bool(merge.args.get("schema_evolution"))
+    for when in merge.args["whens"].expressions:
+        action = when.args["then"]
+        row = BOTH if when.args.get("matched") else TARGET if when.args.get("source") else SOURCE
+        condition = when.args.get("condition")
+        values: Any = None
+        if isinstance(action, exp.Update):
+            kind = "UPDATE"
+            pairs = [(e.this, e.expression) for e in action.expressions if isinstance(e, exp.EQ)]
+            stars = isinstance(action.expressions[0], exp.Star)
+        elif isinstance(action, exp.Insert):
+            kind = "INSERT"
+            stars = isinstance(action.this, exp.Star)
+            columns, given = (
+                [] if stars else e.expressions for e in (action.this, action.expression)
+            )
+            if len(columns) != len(given):
+                recorder.fail(
+                    "not-checked", f"INSERT names {len(columns)} columns for {len(given)} values"
+                )
+            pairs = list(zip(columns, given, strict=True))
+        elif action.name.upper() == "DELETE":
+            kind, pairs, stars = "DELETE", [], False
+        else:
+            recorder.unsupported(f"MERGE with {action.sql('spark')}")
+        if kind != "DELETE":
+            values = "*" if stars else {text(name): text(value) for name, value in pairs}
+        made._when(kind, row, text(condition) if condition else None, values)
+    return made.execute()
+
+
 # Session
 
 
@@ -1188,6 +1405,14 @@ def _session(recorder: Recorder, session: Any) -> None:
             raise AttributeError(name)
         recorder.unsupported(f"spark.{name}")
 
+    set_config = Session.Builder._set_config
+
+    def configure(self: Any, key: Any = None, value: Any = None, *, map: Any = None) -> None:
+        for name, setting in {**({key: value} if key else {}), **(map or {})}.items():
+            conf.set(name, setting)
+        set_config(self, key, value, map=map)
+
+    Session.Builder._set_config = configure
     Session.table = table
     Session._sql = sql
     Session.read = property(lambda self: Reader(recorder, self))
@@ -1224,6 +1449,8 @@ def _run_sql(recorder: Recorder, original: Any, session: Any, query: Any) -> Any
         statement = sqlglot.parse_one(text, dialect="spark")
     except SqlglotError as error:
         recorder.fail("not-checked", f"the SQL cannot be parsed: {error}")
+    if isinstance(statement, exp.Merge):
+        return _merge_sql(recorder, original, session, statement)
     target = None
     if isinstance(statement, exp.Create | exp.Insert) and isinstance(
         statement.expression, exp.Query
@@ -1262,7 +1489,11 @@ def _bind_tables(recorder: Recorder, session: Any, query: exp.Expression) -> Non
         if not isinstance(table.this, exp.Identifier):
             continue  # a function that returns a table
         name = ".".join(part.name for part in table.parts)
-        if name.lower() in steps or name in session.temp_views:
+        around = table.find_ancestor(exp.CTE)
+        # `WITH orders AS (SELECT * FROM orders)` reads the table, unless it is recursive.
+        own = around is not None and around.alias.lower() == name.lower()
+        own = own and not around.parent.args.get("recursive")
+        if (name.lower() in steps and not own) or name in session.temp_views:
             continue
         if table.db.lower() in ("delta", "parquet") and "/" in table.name:
             inside = recorder.location(table.name)
@@ -1373,7 +1604,7 @@ def _modules(recorder: Recorder, session: Any) -> None:
     sys.modules.pop("pyspark.testing", None)
 
     class DeltaTable(Strict):
-        """``delta.tables.DeltaTable``, for reading."""
+        """``delta.tables.DeltaTable``, for reading and merging."""
 
         _owner = "DeltaTable"
 
@@ -1395,5 +1626,8 @@ def _modules(recorder: Recorder, session: Any) -> None:
         def toDF(self) -> Any:
             return self._frame
 
+        def merge(self, source: Any, condition: Any) -> Merge:
+            return Merge(recorder, self._frame, source, condition)
+
     add("delta", DeltaTable=DeltaTable, __path__=[])
-    add("delta.tables", DeltaTable=DeltaTable)
+    add("delta.tables", DeltaTable=DeltaTable, DeltaMergeBuilder=Merge)

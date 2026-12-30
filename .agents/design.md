@@ -617,6 +617,7 @@ plain values.
 | DataFrames in, DataFrame out | Fully. The recommended style |
 | Session in, reads inside, DataFrame out | Fully, if reads resolve |
 | Reads, joins and writes, returns nothing | Each write is an output |
+| `MERGE`, in SQL or by `DeltaTable.merge()` | Fully (§6.4) |
 | `spark.sql("...")` inside | Fully |
 | `count()` or `collect()` in the middle | In part (§6.4) |
 | Script code outside any function | No. Wrap it in a function |
@@ -765,6 +766,19 @@ The plan IR (§6.6) keeps the third and fourth routes open.
 - **Writes** are recorded with the plan written, and not performed. A
   write to a path or table of the contract is checked like a return
   tagged with that table (§5).
+- **Merges** (2026-12-30: a job with one could not pass). The condition is a
+  join of target and source, and has to follow a relationship. A clause is a
+  select over the rows it is for: an insert cannot use the target, a clause for
+  rows not in the source cannot use the source. `UPDATE SET *` and `INSERT *`
+  need every column of the target in the source, unless the schema may evolve.
+  If only the cluster's settings turn evolution on, that is a false alarm;
+  `withSchemaEvolution()` or `spark.conf.set` in the code is seen. A merge that
+  is never executed does nothing, and is `not-checked`. After an evolution the
+  target is still read with its columns in the contract. Not checked: the types
+  of what is written (Stage 5), and whether several source rows meet one row of
+  the target, which Delta refuses when it runs (Stage 3). `DeltaTable.update`
+  and `.delete`, SQL `UPDATE` and `DELETE`, and `df.mergeInto` are
+  `not-checked`.
 - **Actions.** `count`, `collect`, `toPandas`, `first`, `isEmpty` need
   data. In v0.1 they are recorded and return a configured stand-in
   value. Findings on the path taken are still reported, but the
@@ -795,7 +809,9 @@ would. What SQLFrame 4.13.5 does otherwise than Spark, and the layer corrects:
   `o.struct.field` fail; a pivot loses a computed group; `"2025"` is taken for
   a number, not for a column;
 - `o.*` quotes a name with a space twice, and a filter cannot use a column that
-  the `select` before it dropped.
+  the `select` before it dropped;
+- an alias fails on a query with a `WITH`, and the `d` of `d.x` is dropped if a
+  step of the query is called `d`, so x could come from another input.
 
 ### 6.5 Consent to run code
 
@@ -1385,7 +1401,8 @@ allowed. It says nothing about K1, because its author knew this package.
   answers as the expected ones.
 - Then 10 had none, 7 needed an undeclared join allowed, 1 an action, and 1
   used MERGE, which cannot be checked. Since joins of two groups are accepted
-  (§8) it is 11 and 6.
+  (§8) it is 11 and 6, and with MERGE checked (§6.4) 12 and 6: every run
+  passes. The contract had to say that `customer_summary` has customers' keys.
 - 8 of 25 joins, all correct, follow no declared relationship. Two compare a
   table's column with itself, after each side was grouped or ranked by it; two
   look up a rate by a computed day; one is a validity period; three compare
@@ -1393,7 +1410,7 @@ allowed. It says nothing about K1, because its author knew this package.
 - Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
   one follows another declared relationship, and four are hidden because
   `allow` covered every join of a function. Joins are now allowed one by one,
-  and of 27 mistakes 24 are found.
+  and of 27 mistakes 24 are found. With three in the MERGE it is 27 of 30.
 - If CI lacks the library that opens tables, a module that also imported its
   write function could not be checked: 5 of 19 runs had no finding. With
   writers declared (§5.1) it is 9, against 10 with the library.

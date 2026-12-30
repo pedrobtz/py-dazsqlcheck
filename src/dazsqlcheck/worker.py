@@ -34,6 +34,11 @@ def trace(request: Request) -> Result:
         arguments = _bind(function, request, recorder, session, result.bindings)
         if arguments is not None:
             _outputs(function(**arguments), recorder)
+            for merge in recorder.waiting:
+                with recorder.at(merge._place):
+                    recorder.add(
+                        "not-checked", ERROR, "a merge without execute() does nothing: not checked"
+                    )
             if not (recorder.outputs or recorder.joins or recorder.findings):
                 message = "nothing to check: it returned no DataFrame, and it wrote and joined none"
                 recorder.findings.append(Finding("not-checked", ERROR, message))
