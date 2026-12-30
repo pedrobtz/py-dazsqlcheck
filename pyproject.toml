@@ -49,6 +49,8 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# ruff formats Python blocks in Markdown too; the design wraps them for reading.
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
