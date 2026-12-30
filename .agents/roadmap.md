@@ -44,9 +44,10 @@ One pull request each.
   corrected versions pass. A test that checks nothing fails.
 - **Trial** ([#5](https://github.com/pedrobtz/py-dazsqlcheck/issues/5)).
   Four things are recorded, dated, in the design:
-  - K1 counted on at least two real PySpark codebases: the share of joins in
-    functions that trace with at most a one-line binding each. Joins that sit
-    in notebooks are counted apart (Q11).
+  - What `check()` makes of a realistic case. No real codebase is at hand
+    (2026-12-30), so `examples/retail` was written for this; its first results
+    are in §14. A case written here cannot answer K1, which stays open until a
+    real codebase can be tried.
   - K3's comparison with `grainlint` and `querygate-spark`.
   - One `init` against real `abfss://` storage, with the sign-in it used, and
     one `check()` with the contract it wrote.

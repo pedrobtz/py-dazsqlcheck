@@ -784,6 +784,9 @@ would. What SQLFrame 4.13.5 does otherwise than Spark, and the layer corrects:
   for the left one's, so a wrong join could look declared;
 - an expression without an alias is not named as Spark names it,
   `sum(amount)`; a column so named cannot be renamed, silently;
+- `o.*` gives every column of a join, not those of `o`; `struct.*` and
+  `o.struct.field` fail; a pivot loses a computed group; `"2025"` is taken for
+  a number, not for a column;
 - `o.*` quotes a name with a space twice, and a filter cannot use a column that
   the `select` before it dropped.
 
@@ -1358,6 +1361,27 @@ replace. K2 needs key tracking, so it is counted after Stage 4.
   cannot be made sound, there is no product.
 - **K6. Noise.** If trial users suppress more than one finding in five,
   the severities are wrong; fix them before adding features.
+
+**A written case, 2026-12-30.** `examples/retail` has 18 jobs over 16 tables.
+They were written before they were checked, and each ran on Spark 4.3 with
+random data, so a finding on one is a false alarm or something that has to be
+allowed. It says nothing about K1, because its author knew this package.
+
+- At first 9 of 19 runs had no finding. Three jobs met defects: `alias.*` after
+  a new column, `struct.*`, and a pivot. They are fixed, with Spark's own
+  answers as the expected ones.
+- Now 10 have none, 7 need an undeclared join allowed, 1 an action, and 1 uses
+  MERGE, which cannot be checked.
+- 8 of 25 joins, all correct, follow no declared relationship. Two compare a
+  table's column with itself, after each side was grouped or ranked by it; two
+  look up a rate by a computed day; one is a validity period; three compare
+  visitors, similar names and an id from JSON. This is K6's noise.
+- Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
+  one follows another declared relationship, and four are hidden because
+  `allow` covers every join of a function.
+- If CI lacks the library that opens tables, a module that also imports its
+  write function cannot be checked: §5.1 has entry points for reading only.
+  Then 5 of 19 runs have no finding.
 
 Other risks: SQLFrame's release pace (§11); `init` proposing keys that
 hold today by accident; users reading "proven" as a statement about

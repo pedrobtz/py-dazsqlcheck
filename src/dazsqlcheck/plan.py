@@ -271,6 +271,8 @@ def _either(left: Output, right: Output) -> Output:
 
 def _output(value: exp.Expression, scope: Scope, known: Mapping[str, Relation]) -> Output:
     """What is known of a value: something for a bare column, nothing for anything else."""
+    if isinstance(value, exp.Anonymous) and value.name.lower() == "from_json":
+        return Output("", None, _json_type(value))
     if not isinstance(value, exp.Column) or value.name == "*":
         return Output("")
     source = scope.sources.get(value.table)
@@ -288,6 +290,15 @@ def _output(value: exp.Expression, scope: Scope, known: Mapping[str, Relation]) 
         return output
     here = (value.table, *output.origin.instance)
     return replace(output, origin=replace(output.origin, instance=here))
+
+
+def _json_type(value: exp.Anonymous) -> str | None:
+    """The type that `from_json` is told to read, when it is given as text."""
+    given = value.expressions[1] if len(value.expressions) > 1 else None
+    if not isinstance(given, exp.Literal) or not given.is_string:
+        return None
+    text = given.this.strip()
+    return text if text.split("<")[0].lower() in ("struct", "array", "map") else f"struct<{text}>"
 
 
 def _type_of(
@@ -319,6 +330,19 @@ def _type_of(
     if name.lower() not in fields:
         raise Unresolved(name, list(fields), False)
     return fields[name.lower()]
+
+
+def struct_fields(kind: str | None, path: list[str]) -> tuple[bool, list[str] | None]:
+    """Whether a type is known, and the names of its fields if it is a struct."""
+    found: exp.DataType | None = _parsed(kind)
+    for name in path:
+        parts = found.expressions if found and found.is_type("struct") else []
+        found = next((p.args.get("kind") for p in parts if p.name.lower() == name.lower()), None)
+        if parts and found is None:
+            raise Unresolved(name, [p.name for p in parts], False)
+    if found is None or found.is_type("unknown"):
+        return False, None
+    return True, [p.name for p in found.expressions] if found.is_type("struct") else None
 
 
 def _field(value: exp.Expression) -> str | None:

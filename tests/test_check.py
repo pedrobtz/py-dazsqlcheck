@@ -845,6 +845,125 @@ def test_using_more_of_a_replaced_library_than_declared(job, tmp_path):
     assert "readers" in report.findings[0].message
 
 
+# What a star and a pivot give. The expected columns are those of Spark 4.3.
+
+COLUMNS = {
+    "alias.* after a join and a new column": (
+        "o.join(c, F.col('o.customer_id') == F.col('c.customer_id'))"
+        ".withColumn('v', F.lit(2)).select('o.*', 'v')",
+        ["order_id", "customer_id", "amount", "v"],
+    ),
+    "alias.* after a filter on the new column": (
+        "o.join(c, F.col('o.customer_id') == F.col('c.customer_id'))"
+        ".withColumn('v', F.lit(2)).filter('v = 2').select(F.col('o.*'), 'v')",
+        ["order_id", "customer_id", "amount", "v"],
+    ),
+    "alias.* of the joined side": (
+        "o.join(c, 'customer_id').withColumn('v', F.lit(2)).select('c.*')",
+        ["customer_id", "country"],
+    ),
+    "alias.* leaves out new columns": (
+        "o.withColumn('v', F.lit(2)).withColumn('amount', F.lit(1)).select('o.*')",
+        ["order_id", "customer_id"],
+    ),
+    "alias.* leaves out renamed and dropped columns": (
+        "o.withColumnRenamed('amount', 'a').drop('customer_id').select('o.*')",
+        ["order_id"],
+    ),
+    "alias.* leaves out what a select computed": (
+        "o.select('order_id', F.lit(1).alias('amount')).select('o.*')",
+        ["order_id"],
+    ),
+    "alias.* after a group": (
+        "o.groupBy('order_id').agg(F.sum('amount').alias('amount')).select('o.*')",
+        ["order_id"],
+    ),
+    "names written with an alias": (
+        "o.join(c, 'customer_id').select('o.order_id', F.col('c.country'))",
+        ["order_id", "country"],
+    ),
+    "a field of an alias": (
+        "orders.alias('x').filter(\"x.address.zip = '1'\").select('x.address.city')",
+        ["city"],
+    ),
+    "a field of an alias in a join": (
+        "orders.alias('x').join(c, F.col('x.customer_id') == F.col('c.customer_id'))"
+        ".select('x.address.city', 'c.country')",
+        ["city", "country"],
+    ),
+    "a field": ("orders.select('address.city')", ["city"]),
+    "field.*": (
+        "orders.select(F.from_json('Ship Mode', 'a struct<b:int,c:int>').alias('p')).select('p.a.*')",
+        ["b", "c"],
+    ),
+    "struct.*": ("orders.select('order_id', 'address.*')", ["order_id", "city", "zip"]),
+    "alias.struct.*": ("orders.alias('x').select('x.address.*')", ["city", "zip"]),
+    "from_json.*": (
+        "orders.select('order_id', F.from_json('Ship Mode', 'a bigint, b string').alias('p'))"
+        ".select('order_id', 'p.*')",
+        ["order_id", "a", "b"],
+    ),
+    "pivot": (
+        "orders.groupBy(F.year('order_date').alias('y')).pivot('order_id', [1, 2])"
+        ".agg(F.countDistinct('customer_id'))",
+        ["y", "1", "2"],
+    ),
+    "pivot of one named aggregate": (
+        "orders.groupBy('customer_id').pivot('order_id', ['a', 'b']).agg(F.sum('amount').alias('q'))",
+        ["customer_id", "a", "b"],
+    ),
+    "pivot of two aggregates": (
+        "orders.groupBy('customer_id').pivot('order_id', ['a']).agg(F.sum('amount').alias('q'),"
+        " F.max('order_date'))",
+        ["customer_id", "a_q", "a_max(order_date)"],
+    ),
+    "pivot by a method": (
+        "orders.groupBy('customer_id').pivot('order_id', ['a']).sum('amount')",
+        ["customer_id", "a"],
+    ),
+    "pivot by count": (
+        "orders.groupBy('customer_id').pivot('order_id', ['a']).count()",
+        ["customer_id", "a"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", COLUMNS)
+def test_columns_are_those_of_spark(job, case):
+    query, expected = COLUMNS[case]
+    report = job(
+        f"""
+        def f(orders: DataFrame, customers: DataFrame):
+            o = orders.select("order_id", "customer_id", "amount").alias("o")
+            c = customers.alias("c")
+            result = {query}
+            assert result.columns == {expected}, result.columns
+            return result.select(*[F.col(f"`{{name}}`") for name in result.columns])
+        """
+    )
+    assert report.findings == (), str(report)
+
+
+@pytest.mark.parametrize(
+    "query, rule",
+    [
+        ("orders.select('nope.*')", "unknown-column"),
+        ("orders.select('amount.*')", "unknown-column"),
+        ("orders.alias('o').alias('x').select('o.*')", "unknown-column"),
+        ("orders.alias('x').select('x.address.town')", "unknown-column"),
+        ("orders.select(F.from_json('Ship Mode', 'a bigint').alias('p')).select('p.b')",
+         "unknown-column"),
+        ("orders.groupBy('customer_id').pivot('order_id', [1]).agg(F.sum('amuont'))",
+         "unknown-column"),
+        ("orders.groupBy('customer_id').pivot('order_id', [1]).sum('amount').select('2')",
+         "unknown-column"),
+    ],
+)  # fmt: skip
+def test_a_star_or_pivot_that_spark_refuses(job, query, rule):
+    report = job(f"def f(orders: DataFrame):\n    return {query}\n")
+    assert rules(report) == [rule], str(report)
+
+
 # Allowing a finding
 
 
