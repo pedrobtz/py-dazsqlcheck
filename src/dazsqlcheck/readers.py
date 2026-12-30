@@ -132,7 +132,10 @@ class _Reader:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         name = self._table(args, kwargs)
-        inside = self._recorder.location(name) if "://" in name else self._recorder.table(name)
+        inside = self._recorder.find(name)
+        if inside is None:  # the name of no table: a location, or a mistake
+            known = self._recorder
+            inside = known.location(name) if "/" in name else known.table(name)
         return open_table(self._recorder, self._session, inside)
 
     def _table(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:

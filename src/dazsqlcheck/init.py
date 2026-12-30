@@ -12,7 +12,6 @@ from dazsqlcheck.model import Table
 from dazsqlcheck.types import family
 
 _NAME = re.compile(r"[A-Za-z_]\w*")
-_ID = re.compile(r"[0-9A-Fa-f]{32}")  # a GUID without hyphens, which may look like a name
 
 
 def init_contract(
@@ -67,7 +66,7 @@ def name_tables(arguments: Sequence[str]) -> dict[str, str]:
         if not (equals and location and _NAME.fullmatch(name)):
             location = argument
             name = re.split(r"[/\\]", argument.split("?")[0].rstrip("/\\"))[-1]
-            if not _NAME.fullmatch(name) or _ID.fullmatch(name):
+            if not _NAME.fullmatch(name):
                 raise ContractError(f"{name!r} cannot name a table: write NAME={argument}")
         if name in result:
             raise ContractError(f"two tables would be named {name}: write NAME=PATH for one")

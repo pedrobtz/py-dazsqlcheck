@@ -778,20 +778,21 @@ def test_entry_points_take_argument_names_from_the_library(job, tmp_path):
     assert report.findings == (), str(report)
 
 
-# A lake whose folders are ids: the job, or its library, maps names to them.
+# A table's name and its location need have nothing in common.
 
-IDS = "abfss://sales@examplelake.dfs.core.windows.net/1212-21212-1212"
-ID_CONTRACT = CONTRACT.replace(
-    "- {property: aliases, value: [gold.orders_v2]}",
-    f"- {{property: location, value: {IDS}/43434-1214545}}",
-)
+LOCATIONS = ["abfss://sales@examplelake.dfs.core.windows.net/a/b-1", "dbfs:/a/b-1", "/mnt/a/b-1"]
 
 
-@pytest.fixture
-def lake_of_ids(job, monkeypatch):
-    assert ID_CONTRACT != CONTRACT
-    monkeypatch.setattr(f"{__name__}.CONTRACT", ID_CONTRACT)
-    return job
+@pytest.fixture(params=LOCATIONS)
+def location(request, monkeypatch):
+    """Store orders at a path that does not say so."""
+    text = CONTRACT.replace(
+        "- {property: aliases, value: [gold.orders_v2]}",
+        f'- {{property: location, value: "{request.param}"}}',
+    )
+    assert text != CONTRACT
+    monkeypatch.setattr(f"{__name__}.CONTRACT", text)
+    return request.param
 
 
 @pytest.mark.parametrize("column, found", [("amount", []), ("amuont", ["unknown-column"])])
@@ -799,36 +800,41 @@ def lake_of_ids(job, monkeypatch):
     "read",
     ["spark.read.format('delta').load(path)", "spark.sql(f'select * from delta.`{path}`')"],
 )
-def test_a_path_made_of_ids(lake_of_ids, read, column, found):
-    report = lake_of_ids(
+def test_a_location_that_does_not_name_its_table(location, job, read, column, found):
+    report = job(
         f"""
-        DATASETS = {{"orders": "43434-1214545"}}
-
         def f(spark: SparkSession):
-            path = "{IDS}/" + DATASETS["orders"] + "/"
+            path = "{location}/"
             return {read}.select("{column}")
         """
     )
     assert rules(report) == found, str(report)
 
 
-@pytest.mark.parametrize("argument", ["{0}", "{dataset}"])
-def test_an_entry_point_that_takes_an_id(lake_of_ids, tmp_path, argument):
+@pytest.mark.parametrize("how", ["position", "name", "function"])
+def test_an_entry_point_that_returns_a_location(location, job, tmp_path, how):
+    folder = location.removesuffix("b-1")
+    value = {
+        "position": folder + "{0}",
+        "name": folder + "{key}",
+        "function": "resolvers:resolve",
+    }[how]
     (tmp_path / "pyproject.toml").write_text(
-        f'[tool.dazsqlcheck.readers]\n"lakelib.read_id" = "{IDS}/{argument}"\n'
+        f'[tool.dazsqlcheck.readers]\n"lakelib.read" = "{value}"\n'
     )
-    (tmp_path / "lakelib.py").write_text("def read_id(dataset):\n    raise RuntimeError\n")
+    (tmp_path / "resolvers.py").write_text(f"def resolve(key):\n    return '{folder}' + key\n")
+    (tmp_path / "lakelib.py").write_text("def read(key):\n    raise RuntimeError\n")
     source = """
-        from lakelib import read_id
+        from lakelib import read
 
         def f():
-            return read_id("ID").select("amount")
+            return read("KEY").select("amount")
         """
-    report = lake_of_ids(source.replace("ID", "43434-1214545"))
+    report = job(source.replace("KEY", "b-1"))
     assert report.findings == (), str(report)
-    report = lake_of_ids(source.replace("ID", "43434-0000000"))
+    report = job(source.replace("KEY", "b-2"))
     assert rules(report) == ["unknown-table"], str(report)
-    assert "43434-0000000" in report.findings[0].message
+    assert f"stored at {folder}b-2" in report.findings[0].message
 
 
 def test_using_more_of_a_replaced_library_than_declared(job, tmp_path):

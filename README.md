@@ -46,18 +46,12 @@ contract.relate("orders.customer_id", "customers.customer_id")
 contract.save()
 ```
 
-If the folders are ids, give each table its name: `orders=abfss://.../43434-1214545`. When
-your code already maps names to ids, use that map:
+A table is called after its last folder. If that is not its name, write `orders=PATH`, or
+pass names with their paths from Python:
 
 ```python
-from acme.datasets import IDS  # {"orders": "43434-1214545", ...}
-
-LAKE = "abfss://sales@myaccount.dfs.core.windows.net/1212-21212-1212"
-dsc.init_contract({name: f"{LAKE}/{id}" for name, id in IDS.items()}, "contracts/sales.odcs.yaml")
+dsc.init_contract({"orders": path_of("orders")}, "contracts/sales.odcs.yaml")
 ```
-
-The contract keeps each path with its table, so a job that loads the path is checked
-against `orders`, and the report says `orders`.
 
 A relationship to a column that does not exist, has another type or is no key raises an
 error. Run `init` again when a table changes: it updates the columns and keeps the rest.
@@ -102,8 +96,10 @@ name the library's functions that open tables in `pyproject.toml`:
 [tool.dazsqlcheck.readers]
 "acme.lake.read_table" = "{0}"         # its first argument is the table's name
 "acme.lake.latest_orders" = "orders"
-"acme.lake.read_id" = "abfss://sales@myaccount.dfs.core.windows.net/1212-21212-1212/{0}"
 ```
+
+The value may also be a table's location, or `"module:function"`: a function of yours that
+gets the call's arguments and returns a name or a location.
 
 What cannot be checked is reported, never passed over: RDDs, `MERGE` and Java calls are
 errors, and code behind `count()` or `collect()` gives a warning, because it ran with a
