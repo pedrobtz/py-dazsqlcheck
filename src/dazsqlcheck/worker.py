@@ -32,6 +32,8 @@ def trace(request: Request) -> Result:
     """Run the function and collect what was found."""
     recorder = Recorder(request.tables, request.relationships)
     result = Result(recorder.findings, [], recorder.proven)
+    if request.explain:
+        recorder.steps = result.steps
     try:
         session = layer.install(recorder)
         readers.install(request.readers, request.writers, recorder, session)

@@ -24,6 +24,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Tokenizer
 
 from dazsqlcheck import keys
+from dazsqlcheck.check import Step
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
 from dazsqlcheck.outputs import differences
 from dazsqlcheck.plan import (
@@ -133,6 +134,7 @@ class Recorder:
         self.tables, self.relationships = tables, relationships
         self.findings: list[Finding] = []
         self.proven: list[str] = []
+        self.steps: list[Step] | None = None  # each call on a DataFrame, if they are wanted
         self.joins = 0
         self.outputs = 0
         self.plans = Plans(self)
@@ -186,6 +188,11 @@ class Recorder:
         if finding not in known and not (known and rule == "unknown"):
             self.findings.append(finding)
         return finding
+
+    def explain(self, call: str, relation: Relation) -> None:
+        """Keep what a call gives, if that is wanted."""
+        if self.steps is not None:
+            self.steps.append(Step(*self._place, call, _grain(relation)))
 
     def fail(self, rule: str, message: str) -> NoReturn:
         raise Stop(self.add(rule, ERROR, message))
@@ -383,6 +390,21 @@ class Recorder:
         if written := self.views.get(str(path).rstrip("/").lower()):
             return written
         self.fail("unknown-table", f"no table of the contract is stored at {path}")
+
+
+def _grain(relation: Relation) -> str:
+    """What one row stands for, by the smallest keys of the columns that are left."""
+    names = [output.name for output in relation]
+    found = [key for key in relation.facts.keys if key.columns <= set(names)]
+    if any(not key.columns for key in found):
+        return "one row"
+    found.sort(key=lambda key: (not key.strict, len(key.columns), sorted(map(str, key.columns))))
+    texts = [
+        ", ".join(name for name in names if name in key.columns)
+        + ("" if key.strict or key.columns <= relation.facts.required else " if not NULL")
+        for key in found[:2]
+    ]
+    return f"one row per {'; or per '.join(texts)}" if texts else "no key is known"
 
 
 def did_you_mean(name: str, names: Iterable[str]) -> str:
@@ -871,7 +893,8 @@ def _step(
                 args = tuple(_named_as_spark(recorder, frame, arg) for arg in args)
             result = method(self, *args, **kwargs)
             if isinstance(result, DataFrame):
-                recorder.read(result.expression)
+                relation = recorder.read(result.expression)
+                recorder.explain(called, relation)
                 for name, shown in result.display_name_mapping.items():
                     last = name.split(".")[-1]
                     if shown.lower().endswith(f".{last.lower()}"):  # `o.x` is called x
@@ -1122,7 +1145,7 @@ def _grouped(recorder: Recorder) -> None:
     GroupedData._get_function_applied_columns = applied
     for name in ("agg", "count", "mean", "avg", "max", "min", "sum"):
         method = getattr(GroupedData, name)
-        step = _step(recorder, method, by_dict_or_columns, renames=name == "agg")
+        step = _step(recorder, method, by_dict_or_columns, name == "agg", name)
         setattr(GroupedData, name, step)
     pivot = GroupedData.pivot
 
@@ -1606,7 +1629,10 @@ def _session(recorder: Recorder, session: Any) -> None:
         if recorder.busy:
             return _run_sql(recorder, original_sql, self, query)
         with recorder.step():
-            return _run_sql(recorder, original_sql, self, query)
+            result = _run_sql(recorder, original_sql, self, query)
+            if isinstance(result, DataFrame):
+                recorder.explain("sql", recorder.read(result.expression, record=False))
+            return result
 
     def missing(self: Any, name: str) -> NoReturn:
         if name in ("_jvm", "_jsparkSession", "_jsc", "_sc"):

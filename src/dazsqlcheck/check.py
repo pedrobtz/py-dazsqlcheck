@@ -6,16 +6,25 @@ import pickle
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from dazsqlcheck.contract import Contract
-from dazsqlcheck.errors import DazsqlcheckError
+from dazsqlcheck.discover import Comment, comments
 from dazsqlcheck.model import Relationship, Table
-from dazsqlcheck.report import ALLOWABLE, ALLOWABLE_IN_PART, ERROR, Finding, Reasons, Report, allow
+from dazsqlcheck.project import load_settings
+from dazsqlcheck.report import (
+    ALLOWABLE,
+    ALLOWABLE_IN_PART,
+    ALLOWED,
+    ERROR,
+    Finding,
+    Reasons,
+    Report,
+    allow,
+)
 
 _BOOT = (
     "import json, sys; sys.path[:] = json.load(open(sys.argv[1], encoding='utf-8')); "
@@ -32,6 +41,7 @@ class Function:
     module: str
     name: str
     file: str | None
+    root: str | None = None  # a folder to import it from before any other
 
     def __str__(self) -> str:
         return f"{self.module}:{self.name}"
@@ -52,6 +62,17 @@ class Request:
     returns: str | None = None
     writes: dict[str, str] = field(default_factory=dict)
     infer: bool = False
+    explain: bool = False
+
+
+@dataclass(frozen=True)
+class Step:
+    """One call on a DataFrame, and what is known of the rows it gives."""
+
+    file: str | None
+    line: int | None
+    call: str
+    rows: str
 
 
 @dataclass
@@ -62,10 +83,11 @@ class Result:
     bindings: list[str] = field(default_factory=list)
     proven: list[str] = field(default_factory=list)
     inferred: Table | None = None  # what it returns, if that was asked for
+    steps: list[Step] = field(default_factory=list)  # if they were asked for
 
 
 def check(
-    function: Callable[..., Any] | str,
+    function: Callable[..., Any] | str | Function,
     contract: Contract,
     /,
     *,
@@ -89,8 +111,38 @@ def check(
     by ``-> Annotated[DataFrame, "key:a, b"]`` or ``"table:name"``. What is written to a table of the
     contract is compared with it; ``writes`` names the table for any other path or name.
 
+    A comment on the line of a finding, or above it, allows it too:
+    ``# dazsqlcheck: allow[fan-out] reason``.
+
     The function really runs, in another process, with Spark's reads and writes replaced.
     """
+    report, _ = trace(
+        function,
+        contract,
+        tables={**(tables or {}), **bindings},
+        args=args,
+        allow=allow,
+        key=key,
+        returns=returns,
+        writes=writes,
+    )
+    created.append(report)
+    return report
+
+
+def trace(
+    function: Callable[..., Any] | str | Function,
+    contract: Contract,
+    *,
+    tables: Mapping[str, str | Callable[..., Any]] | None = None,
+    args: Mapping[str, Any] | None = None,
+    allow: Mapping[str, str | Mapping[str, str]] | None = None,
+    key: str | Sequence[str] | None = None,
+    returns: str | None = None,
+    writes: Mapping[str, str] | None = None,
+    explain: bool = False,
+) -> tuple[Report, list[Step]]:
+    """What `check` does, and each step of the function if ``explain`` is set."""
     reasons = _reasons(allow or {})
     traced = _locate(function)
     for argument, value in {"returns": returns, **(writes or {})}.items():
@@ -105,27 +157,44 @@ def check(
             traced,
             tuple(contract.tables.values()),
             contract.relationships,
-            _bindings({**(tables or {}), **bindings}),
+            _bindings(tables or {}),
             arguments,
             *_entry_points(),
             _key(key),
             returns,
             dict(writes or {}),
+            explain=explain,
         )
     )
     report = Report(
         str(traced),
-        tuple(_allow(result.findings, reasons)),
+        tuple(_allow(_allowed_by_comments(result.findings), reasons)),
         tuple(result.bindings),
         tuple(result.proven),
         contract.verified,
     )
-    created.append(report)
-    return report
+    return report, result.steps
+
+
+def _allowed_by_comments(findings: Sequence[Finding]) -> list[Finding]:
+    """Allow the findings on whose line, or above it, the code says so and gives a reason."""
+    read: dict[str, list[Comment]] = {}
+    result = []
+    for finding in findings:
+        if finding.file and finding.rule in ALLOWABLE:
+            if finding.file not in read:
+                path = Path(finding.file)
+                read[finding.file] = comments(path) if path.is_file() else []
+            for comment in read[finding.file]:
+                here = comment.about == finding.line and comment.rule == finding.rule
+                if here and comment.reason:
+                    finding = replace(finding, severity=ALLOWED, reason=comment.reason)
+        result.append(finding)
+    return result
 
 
 def infer(
-    function: Callable[..., Any] | str,
+    function: Callable[..., Any] | str | Function,
     contract: Contract,
     /,
     name: str | None = None,
@@ -194,7 +263,14 @@ def _reasons(given: Mapping[str, str | Mapping[str, str]]) -> Reasons:
     return result
 
 
-def _locate(function: Callable[..., Any] | str) -> Function:
+def _entry_points() -> tuple[dict[str, str], dict[str, str]]:
+    settings = load_settings()
+    return settings.readers, settings.writers
+
+
+def _locate(function: Callable[..., Any] | str | Function) -> Function:
+    if isinstance(function, Function):
+        return function
     if isinstance(function, str):
         module, colon, name = function.partition(":")
         if not (module and colon and name):
@@ -213,32 +289,12 @@ def _locate(function: Callable[..., Any] | str) -> Function:
     return Function(module, name, file)
 
 
-def _entry_points() -> tuple[dict[str, str], dict[str, str]]:
-    """The readers and writers in the nearest pyproject.toml."""
-    here = Path.cwd()
-    path = next((p for f in (here, *here.parents) if (p := f / "pyproject.toml").is_file()), None)
-    if path is None:
-        return {}, {}
-    try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as error:
-        raise DazsqlcheckError(f"{path}: {error}") from error
-    ours = config.get("tool", {}).get("dazsqlcheck", {})
-    readers, writers = ours.get("readers", {}), ours.get("writers", {})
-    for name, table in (*readers.items(), *writers.items()):
-        if not isinstance(table, str) or "." not in name:
-            raise DazsqlcheckError(
-                f'{path}: write an entry point as "module.function" = "table", not {name!r}'
-            )
-    if both := readers.keys() & writers.keys():
-        raise DazsqlcheckError(f"{path}: {', '.join(sorted(both))} is both a reader and a writer")
-    return readers, writers
-
-
 def _trace(request: Request) -> Result:
     with tempfile.TemporaryDirectory(prefix="dazsqlcheck-") as folder:
         path, question, answer = (str(Path(folder) / name) for name in ("path", "in", "out"))
-        Path(path).write_text(json.dumps([str(p) for p in sys.path]), encoding="utf-8")
+        first = [request.function.root] if request.function.root else []
+        folders = [*first, *(str(p) for p in sys.path)]
+        Path(path).write_text(json.dumps(folders), encoding="utf-8")
         Path(question).write_bytes(pickle.dumps(request))
         done = subprocess.run(
             [sys.executable, "-c", _BOOT, path, question, answer],

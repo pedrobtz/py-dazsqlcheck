@@ -1,11 +1,14 @@
 """What a check found, and how a test asserts it."""
 
 import warnings
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from dazsqlcheck.model import Verified
 
 ERROR, WARNING, ALLOWED = "error", "warning", "allowed"
+KNOWN = "known"  # it is in the baseline
 
 # Rules that may be allowed. The others mean that the code is wrong or was not checked, and
 # tracing stops there, so allowing one would pass code that nobody looked at.
@@ -90,11 +93,13 @@ class Report:
         lines += [f"  proven  {fact}" for fact in self.proven]
         if self.proven:
             lines.append(f"  Keys and relationships are those of the contract{self._tested()}.")
-        counts = [
-            f"{sum(f.severity == severity for f in self._findings)} {label}"
-            for severity, label in ((ERROR, "errors"), (WARNING, "warnings"))
-        ]
-        return "\n".join([*lines, ", ".join(counts)])
+        return "\n".join([*lines, count(self._findings)])
+
+    def having(self, findings: Iterable[Finding]) -> "Report":
+        """The same report with other findings."""
+        made = Report(self.function, tuple(findings), self.bindings, self.proven, self.verified)
+        self._read = True
+        return made
 
     def _tested(self) -> str:
         if self.verified is None:
@@ -105,6 +110,16 @@ class Report:
 
     def __repr__(self) -> str:
         return f"<Report {self.function}: {len(self._findings)} findings>"
+
+
+def count(findings: Iterable[Finding]) -> str:
+    """Say how many errors and warnings there are, and how many were known."""
+    found = Counter(finding.severity for finding in findings)
+    parts = [
+        f"{found[severity]} {severity}{'' if found[severity] == 1 else 's'}"
+        for severity in (ERROR, WARNING)
+    ]
+    return ", ".join(parts + ([f"{found[KNOWN]} known"] if found[KNOWN] else []))
 
 
 Reasons = dict[str, str | dict[str, str]]

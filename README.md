@@ -155,6 +155,47 @@ Say what one row of the result stands for, and that is checked as well:
 dsc.check(build_revenue, contract, items="order_items", key="customer_id").assert_ok()
 ```
 
+### Check whole folders
+
+Tests are the main way. To check what has no test yet, put this in `pyproject.toml`:
+
+```toml
+[tool.dazsqlcheck]
+contract = "contracts/sales.odcs.yaml"
+paths = ["src"]
+run = true  # agree that your code is imported and run. Or pass --run
+
+[tool.dazsqlcheck.functions."jobs:build_revenue"]  # as in check()
+tables = { items = "order_items" }
+args = { min_date = "2026-01-01" }
+```
+
+```sh
+dazsqlcheck list                             # functions and their tables; runs nothing
+dazsqlcheck check                            # or: check src/jobs.py, check jobs:build_revenue
+dazsqlcheck explain src/jobs.py::build_revenue
+```
+
+`explain` shows what one row stands for after each step:
+
+```text
+  src/jobs.py:6  join  one row per order_id, line_no
+  src/jobs.py:7  agg   one row per customer_id
+```
+
+`check` takes every function that takes or returns a `DataFrame`, or takes a `SparkSession`. One
+that it cannot run, such as a helper whose table is not known, is a warning, unless you named it.
+It exits with 1 on an error, or on a warning with `--strict`. `--format json` is for other tools.
+
+A comment on the line, or above it, allows a finding, in tests too:
+
+```python
+.agg(F.sum("amount"))  # dazsqlcheck: allow[fan-out] each order has one item
+```
+
+In a project with many findings, `dazsqlcheck check --baseline known.json --update-baseline`
+writes them down. With `--baseline known.json`, or `baseline` in the settings, only new ones fail.
+
 ### Results and writes
 
 `returns` compares the result with a table of the contract: its columns, their types and its
