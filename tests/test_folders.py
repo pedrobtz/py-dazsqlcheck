@@ -314,6 +314,16 @@ def test_wrong_settings(project, run, settings, message):
     assert message in err
 
 
+def test_a_missing_path_of_windows_is_no_function(project, run):
+    project({"src/jobs.py": GOOD})
+    code, _, err = run("check", r"D:\work\nowhere")
+    assert code == 2
+    assert "no file or folder" in err
+    code, _, err = run("explain", r"D:\work\jobs.py")
+    assert code == 2
+    assert "name one function" in err
+
+
 def test_nothing_found_is_not_a_pass(project, run):
     project({"src/jobs.py": "x = 1\n"})
     code, _, err = run("check")

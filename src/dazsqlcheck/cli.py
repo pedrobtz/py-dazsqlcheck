@@ -13,7 +13,13 @@ from dazsqlcheck import __version__, baseline
 from dazsqlcheck.check import infer, trace
 from dazsqlcheck.contract import Contract, describe, load_contract
 from dazsqlcheck.errors import DazsqlcheckError
-from dazsqlcheck.folders import Target, check_targets, describe_target, find_targets
+from dazsqlcheck.folders import (
+    Target,
+    check_targets,
+    describe_target,
+    find_targets,
+    is_by_module,
+)
 from dazsqlcheck.init import compare_contract, init_contract, name_tables, suggest
 from dazsqlcheck.project import Settings, load_settings
 from dazsqlcheck.report import ERROR, WARNING, Report, count
@@ -352,7 +358,7 @@ def _json(reports: Sequence[Report], severities: Counter[str]) -> str:
 
 
 def _one(what: str, settings: Settings) -> Target:
-    if ":" not in what:
+    if "::" not in what and not is_by_module(what):
         raise ValueError(f"name one function, as FILE::FUNCTION or MODULE:FUNCTION, not {what}")
     (target,) = find_targets([what], settings)
     return target

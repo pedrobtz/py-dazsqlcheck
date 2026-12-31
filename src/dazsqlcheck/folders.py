@@ -60,7 +60,7 @@ def find_targets(given: Sequence[str], settings: Settings) -> list[Target]:
         if "::" in one:
             path, _, name = one.partition("::")
             add(_named(name, _read(Path(path).resolve(), settings), one))
-        elif not Path(one).exists() and ":" in one and "/" not in one:
+        elif is_by_module(one):
             add(_by_module(one, searched, settings))
         else:
             for target in _read(Path(one).resolve(), settings):
@@ -73,6 +73,11 @@ def find_targets(given: Sequence[str], settings: Settings) -> list[Target]:
     if not targets:
         raise DazsqlcheckError(f"no function takes or returns a DataFrame in {', '.join(given)}")
     return list(targets.values())
+
+
+def is_by_module(name: str) -> bool:
+    """Whether this is ``module:function``, and not a path, which has a colon on Windows too."""
+    return ":" in name and not (Path(name).exists() or "/" in name or "\\" in name)
 
 
 def _read(given: Path, settings: Settings) -> list[Target]:
