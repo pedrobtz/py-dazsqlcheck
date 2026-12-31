@@ -67,13 +67,12 @@ Save this as `test_jobs.py`, and run `pytest`:
 
 ```python
 import dazsqlcheck as dsc
-from jobs import spent
 
 contract = dsc.load_contract("contract.yaml")
 
 
 def test_spent():
-    dsc.check(spent, contract, key="customer_id").assert_ok()
+    dsc.check("jobs:spent", contract, key="customer_id").assert_ok()
 ```
 
 The test fails:
@@ -94,8 +93,9 @@ An order with three lines has its shipping counted three times. `price` belongs 
 sum is right and is not reported. The last lines say what was shown to hold, given that the
 contract is true.
 
-If `import pyspark` fails where you run this, pass `"jobs:spent"` as text in place of the function.
-The checks bring their own `pyspark`.
+`"jobs:spent"` names the function in text, so the test does not import `jobs`, which needs
+PySpark. The check brings its own stand-in for it. Where PySpark is installed, you can import the
+function and pass that: `dsc.check(spent, contract)`.
 
 ## Correct it
 

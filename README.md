@@ -43,13 +43,12 @@ def spent(orders: DataFrame, order_items: DataFrame) -> DataFrame:
 
 ```python
 import dazsqlcheck as dsc
-from jobs import spent
 
 contract = dsc.load_contract("contract.yaml")
 
 
 def test_spent():
-    dsc.check(spent, contract).assert_ok()
+    dsc.check("jobs:spent", contract).assert_ok()
 ```
 
 ```text
