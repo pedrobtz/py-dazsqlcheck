@@ -3,6 +3,8 @@
 import warnings
 from dataclasses import dataclass, replace
 
+from dazsqlcheck.model import Verified
+
 ERROR, WARNING, ALLOWED = "error", "warning", "allowed"
 
 # Rules that may be allowed. The others mean that the code is wrong or was not checked, and
@@ -53,10 +55,12 @@ class Report:
         findings: tuple[Finding, ...],
         bindings: tuple[str, ...] = (),
         proven: tuple[str, ...] = (),
+        verified: Verified | None = None,
     ) -> None:
         self.function = function
         self.bindings = bindings
         self.proven = proven
+        self.verified = verified
         self._findings = findings
         self._read = False
 
@@ -85,12 +89,19 @@ class Report:
         lines += [str(finding) for finding in self._findings]
         lines += [f"  proven  {fact}" for fact in self.proven]
         if self.proven:
-            lines.append("  Keys and relationships are taken from the contract, not from the data.")
+            lines.append(f"  Keys and relationships are those of the contract{self._tested()}.")
         counts = [
             f"{sum(f.severity == severity for f in self._findings)} {label}"
             for severity, label in ((ERROR, "errors"), (WARNING, "warnings"))
         ]
         return "\n".join([*lines, ", ".join(counts)])
+
+    def _tested(self) -> str:
+        if self.verified is None:
+            return ", never tested on the data"
+        if self.verified.current:
+            return f", tested on the data on {self.verified.date}"
+        return f", and have changed since they were tested on the data on {self.verified.date}"
 
     def __repr__(self) -> str:
         return f"<Report {self.function}: {len(self._findings)} findings>"

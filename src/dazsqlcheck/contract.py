@@ -2,6 +2,7 @@
 
 import copy
 import difflib
+import hashlib
 import os
 import re
 import tempfile
@@ -11,12 +12,21 @@ from pathlib import Path
 from typing import Any
 
 from dazsqlcheck.errors import ContractError
-from dazsqlcheck.model import Column, Key, Relationship, Table, find_location, find_table
+from dazsqlcheck.model import (
+    Column,
+    Key,
+    Relationship,
+    Table,
+    Verified,
+    find_location,
+    find_table,
+)
 from dazsqlcheck.types import family, normalise
 from dazsqlcheck.yamlfile import YamlText
 
 API_VERSION = "v3.2.0"
 _NAME = re.compile(r"[A-Za-z_]\w*")
+_VERIFIED = "dazsqlcheckVerified"
 
 
 class Contract:
@@ -54,6 +64,38 @@ class Contract:
     def relationships(self) -> tuple[Relationship, ...]:
         """The declared relationships."""
         return self._relationships
+
+    @property
+    def verified(self) -> Verified | None:
+        """When everything declared was last tested on the data, or None if it never was."""
+        values = [
+            item.get("value")
+            for item in _dicts(self._document.data.get("customProperties"), "customProperties")
+            if item.get("property") == _VERIFIED
+        ]
+        value = values[-1] if values else None
+        if not isinstance(value, dict) or not value.get("date"):
+            return None
+        return Verified(str(value["date"]), value.get("declared") == self._declared())
+
+    def record_verified(self, date: str) -> bool:
+        """Record that all that is declared now was tested on a date. Say whether that is new."""
+        if self.verified == Verified(date, True):
+            return False
+        value = {"date": date, "declared": self._declared()}
+        entries = self._document.data.get("customProperties")
+        for item in _dicts(entries, "customProperties"):
+            if item.get("property") == _VERIFIED:
+                item["value"] = value
+                return True
+        if entries is None:
+            entries = self._document.data["customProperties"] = []
+        entries.append({"property": _VERIFIED, "value": value})
+        return True
+
+    def table(self, name: str) -> Table:
+        """The table of this name in the contract. Raises if there is none."""
+        return _find(self._tables, name)
 
     def find_table(self, name: str) -> Table | None:
         """Find a table by its name, its physical name, an alias or a Databricks name."""
@@ -99,8 +141,16 @@ class Contract:
                 entry = {"type": "foreignKey", "from": left, "to": right}
             holder.setdefault("relationships", []).append(entry)
 
-    def put_table(self, name: str, location: str, columns: Sequence[Column]) -> list[str]:
+    def put_table(
+        self,
+        name: str,
+        location: str | None,
+        columns: Sequence[Column],
+        alias: str | None = None,
+    ) -> list[str]:
         """Add a table, or bring the columns of one up to date. Return what changed.
+
+        ``alias`` is another name for a new table, by which a library knows it.
 
         Keys, relationships, descriptions and other fields stay. ``required`` is added when
         the store says NOT NULL, and is never taken away, because most tables hold no NULLs
@@ -111,23 +161,43 @@ class Contract:
                 f"{name!r} cannot name a table: use letters, digits and underscores"
             )
         if name not in self._tables:
+            entry: dict[str, Any] = {"name": name, "physicalType": "table"}
+            custom = {"location": location, "aliases": [alias] if alias else None}
+            if given := [{"property": k, "value": v} for k, v in custom.items() if v]:
+                entry["customProperties"] = given
+            entry["properties"] = [_new_property(column) for column in columns]
             with self._change() as schema:
-                schema.append(
-                    {
-                        "name": name,
-                        "physicalType": "table",
-                        "customProperties": [{"property": "location", "value": location}],
-                        "properties": [_new_property(column) for column in columns],
-                    }
-                )
+                schema.append(entry)
             return [f"{name}: added, {len(columns)} columns"]
         known = self._tables[name]
-        if location not in known.locations:
+        if location is not None and location not in known.locations:
             raise ContractError(
                 f"{name} is already in the contract, at {', '.join(known.locations) or 'no location'}, "
                 f"not {location}. Give the new table another name, or add the location by hand."
             )
         return self._refresh(known, columns)
+
+    def differences(self, name: str, columns: Sequence[Column]) -> list[str]:
+        """What `put_table` would change, or could not because the contract uses a column."""
+        if name not in self._tables:
+            return [f"{name}: not in the contract"]
+        known = self._tables[name]
+        stored = {column.name for column in columns}
+        result = []
+        for column in known.columns:
+            if column.name not in stored:
+                uses = "; ".join(self._uses(known, column.name))
+                result.append(f"{name}.{column.name}: removed{f' ({uses})' if uses else ''}")
+        for column in columns:
+            label, old = f"{name}.{column.name}", known.column(column.name)
+            if old is None:
+                result.append(f"{label}: added, {column.type}")
+                continue
+            if old.type != column.type:
+                result.append(f"{label}: {old.type or 'no type'} -> {column.type}")
+            if old.nullable and not column.nullable:
+                result.append(f"{label}: now required")
+        return result
 
     def text(self) -> str:
         """The contract as YAML, with ``\\n`` at the end of each line."""
@@ -206,27 +276,42 @@ class Contract:
                 "no longer in the stored table, but used in the contract: "
                 f"{', '.join(used)}. Change the contract first."
             )
-        changes = [f"{known.name}.{name}: removed" for name in gone]
+        changes = self.differences(known.name, columns)
         with self._change(known.name):
             entries = self._entry(known.name)["properties"]
             for position in reversed(range(len(entries))):
                 if entries[position]["name"] in gone:
                     del entries[position]
             for column in columns:
-                label = f"{known.name}.{column.name}"
                 old = known.column(column.name)
                 if old is None:
                     entries.append(_new_property(column))
-                    changes.append(f"{label}: added, {column.type}")
                     continue
                 entry = self._property(known.name, column.name)
                 if old.type != column.type:
                     entry["physicalType"] = column.type
-                    changes.append(f"{label}: {old.type or 'no type'} -> {column.type}")
-                if not column.nullable and not entry.get("required"):
+                if old.nullable and not column.nullable:
                     entry["required"] = True
-                    changes.append(f"{label}: now required")
         return changes
+
+    def _declared(self) -> str:
+        """A short text that changes with any key, relationship or required column.
+
+        Not with what no data can show: what a function returns.
+        """
+        stored = {table.name: table for table in self._tables.values() if table.stored}
+        facts = [
+            f"{table.name} key {sorted(key.columns)}"
+            for table in stored.values()
+            for key in table.keys
+        ]
+        facts += [
+            f"{t.name}.{c.name}" for t in stored.values() for c in t.columns if not c.nullable
+        ]
+        facts += [
+            str(link) for link in self._relationships if {link.table, link.to_table} <= set(stored)
+        ]
+        return hashlib.sha256("\n".join(sorted(facts)).encode()).hexdigest()[:12]
 
     def _uses(self, table: Table, column: str) -> Iterator[str]:
         for key in table.keys:
@@ -460,12 +545,17 @@ def _split(name: str) -> tuple[str, str]:
     return table, column
 
 
+def _find(tables: dict[str, Table], name: str) -> Table:
+    if name not in tables:
+        raise ContractError(f"no table {name} in the contract{_did_you_mean(name, tables)}")
+    return tables[name]
+
+
 def _find_column(tables: dict[str, Table], table: str, column: str) -> Column:
-    if table not in tables:
-        raise ContractError(f"no table {table} in the contract{_did_you_mean(table, tables)}")
-    found = tables[table].column(column)
+    owner = _find(tables, table)
+    found = owner.column(column)
     if found is None:
-        names = [c.name for c in tables[table].columns]
+        names = [c.name for c in owner.columns]
         raise ContractError(f"no column {column} in {table}{_did_you_mean(column, names)}")
     return found
 

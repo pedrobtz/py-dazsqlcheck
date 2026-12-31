@@ -62,7 +62,7 @@ cannot, and should not need a credential to test a pull request.
 
 | Step | Who runs it | Reaches Azure |
 | --- | --- | --- |
-| `init`: copy schemas into ODCS | A developer | Yes, Delta logs only |
+| `init`: copy schemas into ODCS | A developer | Yes, Delta logs only; rows with `--test-keys` |
 | Add keys and relationships | A developer, by hand | No |
 | `check` and pytest | CI, on every pull request | No |
 | `init --diff`, `verify` | A developer or scheduled job | Yes |
@@ -1028,7 +1028,8 @@ prototype ran traced plans on DuckDB through SQLGlot's transpiler, but
 generated no witness.
 
 Every "proven" is relative to the contract. The report lists the keys
-it used and when `verify` last tested them on data.
+it used and says when `verify` last tested them on data, if ever, and
+whether a key, relationship or required column has changed since.
 
 ### 7.5 Soundness notes
 
@@ -1111,7 +1112,8 @@ json`.
 
 ```text
 dazsqlcheck init PATH [NAME=PATH ...] -o contracts/sales.odcs.yaml
-dazsqlcheck verify                # retest declared keys on the data
+dazsqlcheck init --diff -o contracts/sales.odcs.yaml   # compare with the store
+dazsqlcheck verify -c contracts/sales.odcs.yaml        # test declared keys on the data
 dazsqlcheck list src/             # candidates and bindings, parse only
 dazsqlcheck check src/ --run      # trace and check
 dazsqlcheck explain src/jobs.py::build_revenue   # grain after each step
@@ -1294,21 +1296,34 @@ leave every column nullable.
 2. **Candidates by name.** Keys: NOT NULL columns named `id`,
    `<table>_id`, `*_key`. Relationships: a column named like another
    table's candidate key, with a compatible type.
-3. **Tests on data**, with DuckDB over Delta: duplicates and NULLs per
+3. **Tests on data**, with delta-rs's own query engine: duplicates and NULLs per
    candidate key, orphans per candidate relationship. A full scan of
    the key columns by default. `--sample` is cheaper and can refute a
-   key but never support it, and the draft says so.
+   key but never support it, and the output says so.
 4. **Confirmation.** A table of candidates with their evidence; the
-   user accepts or rejects each. Nothing is declared unseen.
+   user accepts or rejects each. Nothing is declared unseen. Without a
+   terminal nothing is declared, and the calls are printed. A refuted key
+   is not offered; a relationship with orphans is, unless every row is one.
 5. **The ODCS file**, in the form of §3.
 
+Changed on 2026-12-31, in Stage 6: no DuckDB. Its Delta extension is a
+download, and deltalake already brings an engine (DataFusion). On tables
+written by Spark 4.3 it left out rows under a deletion vector, followed a
+renamed column under column mapping, and grouped NaN and -0.0 as Spark does.
+Testing 20 million rows with a key and a relationship took 2 seconds and
+under 1 GB on a laptop. Memory grows with the number of distinct keys.
+
 **From an entry point.** Where tables are known by internal name and
-not by path, `init --reader acme.lake.read_table --tables orders,...`
-calls the real library in the developer's own Spark session and copies
+not by path, `init orders customers=gold.customers-v2 --reader
+acme.lake.read_table` calls the real library in the developer's own Spark
+session and copies
 `df.schema`, which reads no rows. It records what the reader returns,
 including columns the library adds, so it is the better source whenever
 §5.1 applies. It needs Spark and access, which a developer has and CI
-does not. Conjecture; not tried.
+does not. Tried on 2026-12-31 with Spark 4.3 and a made-up library over local
+Delta tables. A parameter that wants a `SparkSession` is given one. The
+library's own name is kept under `aliases`, or as the location if it is one.
+A table without a location cannot be tested by `verify`.
 
 Run again later, `init` updates new, changed and removed columns and
 leaves hand edits alone. A key or relationship whose column has gone is an
@@ -1316,9 +1331,24 @@ error, and nothing is written. `required` is added when the store says NOT
 NULL and never removed, since a person may have added it. `init --diff` only compares, and
 exits non-zero on a difference. It needs the store, so it belongs in a
 scheduled job with access or on a developer's machine: CI cannot see
-that the committed contract has gone stale. `verify` repeats step 3 for the
-declared keys and relationships and records the date in a contract-level
-custom property.
+that the committed contract has gone stale. With no tables named, both take
+those of the contract.
+
+`verify` repeats step 3 for the declared keys and relationships. Decided on
+2026-12-31:
+
+- It also counts NULLs in columns that only the contract calls `required`,
+  because the checks rely on those too. Delta enforces its own.
+- If everything holds, it records the date in a contract-level custom
+  property, `dazsqlcheckVerified`, with a short digest of what was declared.
+  A key added later would otherwise pass as tested. A failure, a table that
+  cannot be read or a sample records nothing.
+- Orphans fail it, although no check relies on their absence (§7.3): the
+  relationship does not hold. `--allow-orphans` accepts them, unless no row
+  has a match, which means that the relationship is wrong.
+- A table with several locations is read at the first, and the output says
+  so. `NAME=PATH` names another.
+- What a function returns is not stored, so it is not tested.
 
 ## 11. Dependencies and licences
 
@@ -1326,7 +1356,7 @@ custom property.
 | --- | --- | --- |
 | `dazsqlcheck` | sqlglot, sqlframe, ruamel.yaml | MIT, MIT, MIT |
 | `dazsqlcheck[data]` | duckdb (witnesses, fixtures) | MIT |
-| `dazsqlcheck[init]` | deltalake, duckdb, dazapiz | Apache-2.0, MIT, MIT |
+| `dazsqlcheck[init]` | deltalake | Apache-2.0 |
 
 It is a development dependency: nothing is installed where the job runs.
 pytest and PySpark are the user's own. Nothing is vendored.
@@ -1438,7 +1468,8 @@ covered by the Spark-style logs of oracle 5.
 - **Not covered:** streaming, the RDD API, pandas-on-Spark, Scala, SQL
   files outside Python.
 - **The contract can be wrong.** A declared key the data breaks makes
-  "proven" false. `verify` is the only defence and it is manual.
+  "proven" false. `verify` is the only defence, and someone has to run it.
+  The report says when that was.
 
 ## 14. Risks and kill criteria
 
@@ -1628,9 +1659,9 @@ Each has a recommendation and how sure it is.
   its ends then sit together. Several files are accepted and merged; a
   relationship across files uses the table's name, which must be unique.
   Confidence: high.
-- **Q9. Sign-in for `init`.** Recommended: `dazapiz` for DuckDB, and
-  delta-rs's own Azure CLI option or a token from the same credential
-  for the logs. Neither was run against real storage. Confidence:
+- **Q9. Sign-in for `init` and `verify`.** Recommended: delta-rs's own Azure
+  CLI option, for logs and rows alike (2026-12-31: `dazapiz` was meant for
+  DuckDB, which is not used). Not run against real storage. Confidence:
   medium.
 - **Q10. Keys with a condition.** Recommended: not in v0.1; later a
   custom property naming the filter under which a key holds.

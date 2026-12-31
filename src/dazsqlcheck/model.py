@@ -62,6 +62,14 @@ class Relationship:
         return ", ".join(pairs)
 
 
+@dataclass(frozen=True)
+class Verified:
+    """When the keys and relationships were tested on the data, and if they are still those."""
+
+    date: str
+    current: bool
+
+
 def find_table(tables: Iterable[Table], name: str) -> Table | None:
     """Find a table by its name or an alias, as Spark would: without regard to case."""
     wanted = name.replace("`", "").lower()
@@ -75,3 +83,11 @@ def find_location(tables: Iterable[Table], path: str) -> Table | None:
     """Find the table stored at a path."""
     wanted = path.rstrip("/")
     return next((t for t in tables if wanted in (p.rstrip("/") for p in t.locations)), None)
+
+
+def split_path(path: str) -> tuple[str, list[str]]:
+    """Split ``acme.lake.Client.read``: a class starts with a capital, a module does not."""
+    parts = path.split(".")
+    at = next((i for i, part in enumerate(parts) if part[:1].isupper()), len(parts) - 1)
+    at = min(max(at, 1), len(parts) - 1)
+    return ".".join(parts[:at]), parts[at:]

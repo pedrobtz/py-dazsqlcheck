@@ -34,8 +34,9 @@ belongs in `py-actions`, not here.
 
 - `contract.py`: the ODCS file and its edits. `model.py`: what the rest of the
   package sees of it. `yamlfile.py`: text in and out without disturbing layout.
-- `delta.py`: the only module that touches storage. `init.py`: `init` and its
-  guesses. `types.py`: Spark type names.
+- `delta.py`: the only module that touches storage. `init.py`: `init`, `--diff`, `--reader` and
+  the guesses. `verify.py`: tests keys on the rows, declared or guessed. `types.py`: Spark type
+  names.
 - `check.py`: `check()`, which starts a process for each function. `worker.py`:
   that process: binds parameters, calls the function. `report.py`: the result.
 - `layer.py`: `pyspark` without Spark, by changing SQLFrame in place. Only the

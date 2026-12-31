@@ -30,8 +30,8 @@ One pull request each.
 | 3 | Key propagation, with its reference interpreter and mutants | §7, §12 | Done |
 | 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | Done |
 | 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Done |
-| 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Next |
-| 7 | Command line over folders, suppression, baseline, documentation, 0.1.0 | §9 | |
+| 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Done |
+| 7 | Command line over folders, suppression, baseline, documentation, 0.1.0 | §9 | Next |
 
 ## Exit criteria
 
@@ -75,4 +75,11 @@ One pull request each.
   key that does not hold. A function takes what another declares, or else what it
   gives. An inferred entry, added to the contract, is matched by its function.
 
-Stages 6 and 7 get theirs when they start.
+- **Stage 6.** A column added, removed or retyped in the store is found by
+  `init --diff`, which writes nothing. Duplicates, NULLs and orphans planted in
+  local Delta tables are found by `--test-keys` and by `verify`; a table that
+  cannot be read and a sample are never a pass. The date is recorded only if all
+  holds, and the report says if the contract has changed since. `--reader` copies
+  the columns of what a library returns, tried once in a real Spark session.
+
+Stage 7 gets its own when it starts.

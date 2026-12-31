@@ -29,7 +29,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-# Only `init` reads the store. CI checks code against the contract and does not need it.
+# Only `init` and `verify` read the store. CI checks code against the contract and does not need it.
 init = ["deltalake>=1.7.0"]
 
 [project.scripts]

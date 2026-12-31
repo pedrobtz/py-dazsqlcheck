@@ -1,14 +1,18 @@
 """Write the first contract from stored tables, or bring one up to date."""
 
+import importlib
+import inspect
+import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from dazsqlcheck.contract import Contract, load_contract
-from dazsqlcheck.delta import read_columns
+from dazsqlcheck.delta import columns_of, read_columns
 from dazsqlcheck.errors import ContractError, StoreError
-from dazsqlcheck.model import Table
+from dazsqlcheck.model import Column, Relationship, Table, split_path
 from dazsqlcheck.types import family
 
 _NAME = re.compile(r"[A-Za-z_]\w*")
@@ -18,44 +22,138 @@ def init_contract(
     tables: Sequence[str] | Mapping[str, str],
     path: str | os.PathLike[str],
     storage_options: Mapping[str, str] | None = None,
+    reader: str | None = None,
 ) -> tuple[Contract, list[str]]:
     """Copy the schemas of Delta tables into the contract at ``path``, and save it.
 
     ``tables`` holds table paths, or names with their paths. A path without a name is
-    called after its last folder. Tables that the file already has are brought up to date,
-    and the rest of the file stays. If any table cannot be read, nothing is written.
+    called after its last folder. With none, it takes every table of the contract that has a
+    location. Tables that the file already has are brought up to date, and the rest of the file
+    stays. If any table cannot be read, nothing is written.
+
+    ``reader`` is the ``module.function`` of a library that opens a table by its own name or
+    location, which ``tables`` then holds. It is called in a real Spark session, for the
+    columns of what it returns.
 
     Returns the contract and a list of what changed.
     """
-    named = dict(tables) if isinstance(tables, Mapping) else name_tables(tables)
-    if not named:
-        raise ContractError("name at least one table")
     target = Path(path)
     if target.exists():
         contract = load_contract(target)
     else:
         contract = Contract.new(target.name.split(".")[0] or "contract", target)
-    columns, failed = {}, []
+    named = _named(tables, contract, reader)
+    columns = _columns(named, storage_options, reader)
+    changes = []
+    for name, source in named.items():
+        location, alias = source.rstrip("/"), None
+        if reader and "/" not in source:  # what only the library knows
+            location, alias = None, source if source != name else None
+        changes += contract.put_table(name, location, columns[name], alias)
+    if changes:
+        contract.save()
+    return contract, changes
+
+
+def compare_contract(
+    path: str | os.PathLike[str],
+    tables: Sequence[str] | Mapping[str, str] = (),
+    storage_options: Mapping[str, str] | None = None,
+    reader: str | None = None,
+) -> list[str]:
+    """List how stored tables differ from the contract at ``path``. Writes nothing.
+
+    The arguments are those of `init_contract`.
+    """
+    contract = load_contract(path)
+    named = _named(tables, contract, reader)
+    columns = _columns(named, storage_options, reader)
+    return [line for name in named for line in contract.differences(name, columns[name])]
+
+
+def _named(
+    tables: Sequence[str] | Mapping[str, str], contract: Contract, reader: str | None
+) -> dict[str, str]:
+    named = dict(tables) if isinstance(tables, Mapping) else name_tables(tables)
+    if not named and not reader:
+        known = contract.tables.values()
+        named = {table.name: table.locations[0] for table in known if table.locations}
+    if not named:
+        raise ContractError("name at least one table")
     for name, location in named.items():
         if "?" in location:
             raise ContractError(
                 f"{name}: give the path without what follows the `?`. It is saved in the "
                 "contract, and may hold a secret."
             )
+    return named
+
+
+def _columns(
+    named: Mapping[str, str], storage_options: Mapping[str, str] | None, reader: str | None
+) -> dict[str, list[Column]]:
+    """The columns of every table, or an error that names all that could not be read."""
+    read = _reader(reader) if reader else lambda place: read_columns(place, storage_options)
+    columns, failed = {}, []
+    for name, location in named.items():
         try:
-            columns[name] = read_columns(location, storage_options)
+            columns[name] = read(location)
         except StoreError as error:
             failed.append(str(error))
     if failed:
         raise StoreError("\n".join(failed))
-    changes = [
-        change
-        for name, location in named.items()
-        for change in contract.put_table(name, location.rstrip("/"), columns[name])
-    ]
-    if changes:
-        contract.save()
-    return contract, changes
+    return columns
+
+
+def _reader(path: str) -> Callable[[str], list[Column]]:
+    """Read columns through a function or method of a library, by its full import path."""
+    if "." not in path:
+        raise ValueError(f"{path!r}: write a reader as module.function")
+    module, names = split_path(path)
+    try:
+        function: Any = importlib.import_module(module)
+        for name in names:
+            # A method needs an object. One that takes arguments to make needs a function.
+            function = getattr(function() if inspect.isclass(function) else function, name)
+        parameters = inspect.signature(function).parameters.values()
+    except Exception as error:  # whatever a library does when it is imported
+        raise StoreError(
+            f"cannot use the reader {path}: {type(error).__name__}: {error}"
+        ) from error
+    sessions = [p.name for p in parameters if _takes_session(p)]
+    given = {name: _session() for name in sessions}
+    # The table is the first parameter left, by name where a session may stand before it.
+    first = next((p for p in parameters if p.name not in given), None)
+    by_name = first is not None and first.kind is first.POSITIONAL_OR_KEYWORD
+
+    def read(table: str) -> list[Column]:
+        try:
+            if by_name:
+                frame = function(**given, **{first.name: table})
+            else:
+                frame = function(table, **given)
+            schema = getattr(frame, "schema", None)
+            if schema is None:
+                raise TypeError(f"it returned {type(frame).__name__}, not a DataFrame")
+            return columns_of(json.loads(schema.json()))
+        except Exception as error:
+            raise StoreError(
+                f"{path} cannot read {table}: {type(error).__name__}: {error}"
+            ) from error
+
+    return read
+
+
+def _takes_session(parameter: inspect.Parameter) -> bool:
+    if parameter.default is not parameter.empty:
+        return False
+    return parameter.name == "spark" or "SparkSession" in str(parameter.annotation)
+
+
+def _session() -> Any:
+    from pyspark.sql import SparkSession
+
+    return SparkSession.builder.getOrCreate()
 
 
 def name_tables(arguments: Sequence[str]) -> dict[str, str]:
@@ -79,14 +177,26 @@ def suggest(contract: Contract) -> list[str]:
 
     The names are the only evidence, so nothing is added to the contract.
     """
+    keys, links = candidates(contract)
+    return [key_call(name, key) for name, key in keys.items()] + [link_call(link) for link in links]
+
+
+def key_call(table: str, column: str) -> str:
+    return f'contract.set_key("{table}", "{column}")'
+
+
+def link_call(link: Relationship) -> str:
+    return (
+        f'contract.relate("{link.table}.{link.columns[0]}", "{link.to_table}.{link.to_columns[0]}")'
+    )
+
+
+def candidates(contract: Contract) -> tuple[dict[str, str], list[Relationship]]:
+    """Guess keys, by table, and relationships from column names. None of them is declared."""
     tables = contract.tables
     keys = {name: key for name, table in tables.items() if (key := _likely_key(table))}
-    calls = [
-        f'contract.set_key("{name}", "{key}")'
-        for name, key in keys.items()
-        if not tables[name].keys
-    ]
     linked = {(link.table, link.columns, link.to_table) for link in contract.relationships}
+    links = []
     for name, table in tables.items():
         for column in table.columns:
             for other, key in keys.items():
@@ -98,8 +208,8 @@ def suggest(contract: Contract) -> list[str]:
                 target = tables[other].column(key)
                 if None in (column.type, target.type) or family(column.type) != family(target.type):
                     continue
-                calls.append(f'contract.relate("{name}.{column.name}", "{other}.{key}")')
-    return calls
+                links.append(Relationship(name, (column.name,), other, (key,)))
+    return {name: key for name, key in keys.items() if not tables[name].keys}, links
 
 
 def _likely_key(table: Table) -> str | None:
