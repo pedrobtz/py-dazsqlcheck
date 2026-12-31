@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.1.0
+## Unreleased
+
+## 0.1.0 (2026-12-31)
 
 - `check()` runs a PySpark function on empty stand-ins for its tables, without Spark or
   Java, and reports unknown and ambiguous columns, unknown tables and joins that follow no

@@ -1,6 +1,6 @@
 [project]
 name = "dazsqlcheck"
-version = "0.1.0"
+version = "0.1.1.dev0"
 description = "Check the queries your PySpark functions build, without Spark or access to the data."
 readme = "README.md"
 authors = [{ name = "pedrobtz" }]

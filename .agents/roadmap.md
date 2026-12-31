@@ -32,7 +32,7 @@ One pull request each.
 | 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Done |
 | 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Done |
 | 7 | Command line over folders, settings, comments, baseline, JSON, `explain` | §9 | Done |
-| 8 | Real Spark in CI, documentation, 0.1.0 on PyPI | §12.2 | Done, but for publishing |
+| 8 | Real Spark in CI, documentation, 0.1.0 on PyPI | §12.2 | Done; 0.1.0 published 2026-12-31 |
 
 ## Exit criteria
 
