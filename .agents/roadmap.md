@@ -28,8 +28,8 @@ One pull request each.
 | 2 | `check()` in pytest: function shapes, entry points, unknown columns and tables, undeclared joins | §5, §6 | Done |
 | Trial | Run on real functions; compare with `querygate-spark`; `init` against `abfss://`. Decide whether to continue | §14, Q1 | Continue; three parts open |
 | 3 | Key propagation, with its reference interpreter and mutants | §7, §12 | Done |
-| 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | Next |
-| 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | |
+| 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | Done |
+| 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Next |
 | 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | |
 | 7 | Command line over folders, suppression, baseline, documentation, 0.1.0 | §9 | |
 
@@ -63,4 +63,10 @@ One pull request each.
   tests. In `examples/retail` a join of a table with its own group, or with the
   first row of each, needs no `allow`.
 
-Stages 4 to 7 get theirs when they start.
+- **Stage 4.** For random DataFrame and SQL jobs, each value depends only on the
+  rows it is said to come from, and is there once where that is claimed, on rows
+  that SQLite gives. Each kind of finding has cases that must be found and
+  correct ones that must not. In `examples/retail` the two double counts that
+  Stage 3 missed are found, and no correct job needs a new `allow`.
+
+Stages 5 to 7 get theirs when they start.

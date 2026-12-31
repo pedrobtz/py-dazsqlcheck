@@ -1,100 +1,11 @@
 """`check()` end to end: each test writes a job, and the job is traced in its own process."""
 
-import textwrap
+import time
 
 import pytest
+from shop import CONTRACT, LAKE, line_of, rules
 
 import dazsqlcheck as dsc
-
-CONTRACT = """\
-apiVersion: v3.2.0
-kind: DataContract
-id: shop
-version: 1.0.0
-status: active
-servers:
-  - server: lake
-    type: azure
-    format: delta
-    location: abfss://sales@examplelake.dfs.core.windows.net/gold/{model}
-  - server: warehouse
-    type: databricks
-    catalog: main
-    schema: sales
-schema:
-  - name: customers
-    properties:
-      - {name: customer_id, physicalType: bigint, primaryKey: true}
-      - {name: country, physicalType: string}
-  - name: orders
-    customProperties:
-      - {property: aliases, value: [gold.orders_v2]}
-    properties:
-      - {name: order_id, physicalType: bigint, primaryKey: true}
-      - name: customer_id
-        physicalType: bigint
-        relationships: [{type: foreignKey, to: customers.customer_id}]
-      - {name: order_date, physicalType: date}
-      - {name: amount, physicalType: "decimal(18,2)"}
-      - {name: tags, physicalType: "array<string>"}
-      - {name: address, physicalType: "struct<city:string,zip:string>"}
-      - {name: Ship Mode, physicalType: string}
-  - name: order_items
-    properties:
-      - {name: order_id, physicalType: bigint, primaryKey: true, primaryKeyPosition: 1,
-         relationships: [{type: foreignKey, to: orders.order_id}]}
-      - {name: line_no, physicalType: int, primaryKey: true, primaryKeyPosition: 2}
-      - {name: qty, physicalType: int}
-  - name: parcels
-    relationships:
-      - type: foreignKey
-        from: [parcels.order_id, parcels.line_no]
-        to: [order_items.order_id, order_items.line_no]
-    properties:
-      - {name: order_id, physicalType: bigint}
-      - {name: line_no, physicalType: int}
-      - {name: weight, physicalType: double}
-"""
-
-LAKE = "abfss://sales@examplelake.dfs.core.windows.net/gold"
-
-IMPORTS = """\
-import functools
-from typing import Annotated
-from pyspark.sql import DataFrame, SparkSession, Window
-from pyspark.sql import functions as F
-"""
-
-
-@pytest.fixture
-def contract():
-    return dsc.Contract(CONTRACT)
-
-
-@pytest.fixture
-def job(tmp_path, monkeypatch):
-    """Write a module called jobs and return a function that checks one of its functions."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.syspath_prepend(tmp_path)
-    # Two versions of one size, written in one second, would share their bytecode.
-    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-
-    def write(source, name="f", **options):
-        text = IMPORTS + textwrap.dedent(source)
-        (tmp_path / "jobs.py").write_text(text, encoding="utf-8")
-        return dsc.check(f"jobs:{name}", dsc.Contract(CONTRACT), **options)
-
-    return write
-
-
-def rules(report):
-    return [finding.rule for finding in report.findings]
-
-
-def line_of(tmp_path, text):
-    lines = (tmp_path / "jobs.py").read_text(encoding="utf-8").splitlines()
-    return next(number for number, line in enumerate(lines, 1) if text in line)
-
 
 # Shapes of function (design 5.3)
 
@@ -493,14 +404,14 @@ DECLARED = {
     'customers, "customer_id")',
     "through a union": 'orders.union(orders).join(customers, "customer_id")',
     "after another join": 'items.join(orders, "order_id").join(customers, "customer_id")',
-    "composite": 'parcels.join(items, ["order_id", "line_no"])',
+    "composite": 'parcels.join(items, ["order_id", "line_no"], "left")',
     "three aliases": 'orders.alias("o").join(customers.alias("c"), F.col("o.customer_id") == '
     'F.col("c.customer_id")).join(items.alias("i"), F.col("o.order_id") == F.col("i.order_id"))'
-    '.groupBy("c.country").agg(F.sum("i.qty"), F.sum("o.amount"))',
+    '.groupBy("c.country").agg(F.sum("i.qty"), F.max("o.amount"))',
     "semi": 'orders.join(customers, "customer_id", "left_semi")',
     "broadcast": 'orders.join(F.broadcast(customers), "customer_id")',
     "composite by aliases": 'parcels.alias("p").join(items.alias("i"), '
-    '(F.col("p.order_id") == F.col("i.order_id")) & (F.col("p.line_no") == F.col("i.line_no")))',
+    '(F.col("p.order_id") == F.col("i.order_id")) & (F.col("p.line_no") == F.col("i.line_no")), "left")',
 }
 FRAMES = "orders: DataFrame, customers: DataFrame, items, parcels: DataFrame"
 
@@ -530,12 +441,24 @@ UNDECLARED = {
     '.join(customers, "customer_id")',
     "never used": 'orders if parcels.join(orders, "order_id") else None',
 }
+# Of these, the ones in which a row of either side may meet several of the other
+REPEATING = (
+    "half a composite key",
+    "computed column",
+    "cast",
+    "or",
+    "inequality",
+    "cross",
+    "no condition",
+)
 
 
 @pytest.mark.parametrize("case", UNDECLARED)
 def test_undeclared_join(job, case):
     report = job(f"def f({FRAMES}):\n    return {UNDECLARED[case]}\n", items="order_items")
-    assert rules(report) == ["undeclared-join"], str(report)
+    expected = "many-to-many" if case in REPEATING else "undeclared-join"
+    assert rules(report) == [expected], str(report)
+    assert "no declared" in str(report) or "the join has no" in str(report)
     assert not report.ok
 
 
@@ -652,8 +575,11 @@ def test_other_joins_of_a_table_with_itself_are_undeclared(job, case):
         f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{MORE_PER_VALUE[case]}\n",
         items="order_items",
     )
-    assert "undeclared-join" in rules(report), str(report)
-    assert set(rules(report)) == {"undeclared-join"}, str(report)
+    # Two groups that are one row per value each, of columns that are not declared to be related
+    apart = ("the same name in another table", "another column")
+    expected = "undeclared-join" if case in apart else "many-to-many"
+    assert rules(report)[-1:] == [expected], str(report)
+    assert set(rules(report)) <= {"undeclared-join", "many-to-many"}, str(report)
 
 
 @pytest.mark.parametrize(
@@ -671,7 +597,7 @@ def test_a_join_with_a_single_row_needs_no_condition(job, one, more):
     report = job(f"{source}customers.crossJoin({one})\n")
     assert report.findings == (), report
     assert "one row" in report.proven[0]
-    assert rules(job(f"{source}customers.crossJoin({more})\n")) == ["undeclared-join"]
+    assert rules(job(f"{source}customers.crossJoin({more})\n")) == ["many-to-many"]
 
 
 def test_a_composite_key_split_over_two_instances_is_not_declared(job):
@@ -686,7 +612,8 @@ def test_a_composite_key_split_over_two_instances_is_not_declared(job):
         """,
         items="order_items",
     )
-    assert rules(report) == ["undeclared-join"] * 2, str(report)
+    assert rules(report) == ["many-to-many"] * 2, str(report)
+    assert "no declared relationship covers" in report.findings[1].message
 
 
 def test_a_step_in_sql_named_like_the_table_it_reads(job):
@@ -708,7 +635,7 @@ def test_a_step_in_sql_and_an_alias_of_one_name(job):
             return made.join(customers.alias("d"), F.col("c.customer_id") == F.col("d.customer_id")
                              ).select("c.order_id", "d.COLUMN")
         """
-    allow = {"undeclared-join": {"orders.customer_id = orders.customer_id": "a test"}}
+    allow = {"many-to-many": {"orders.customer_id = orders.customer_id": "a test"}}
     assert job(source.replace("COLUMN", "country"), allow=allow).ok
     assert rules(job(source.replace("COLUMN", "order_id"), allow=allow))[1:] == ["unknown-column"]
 
@@ -717,7 +644,7 @@ def test_a_step_in_sql_and_an_alias_of_one_name(job):
     ("query", "expected"),
     [
         ("SELECT 1 AS x FROM orders o, customers c WHERE o.customer_id = c.customer_id", []),
-        ("SELECT 1 AS x FROM orders o, customers c WHERE o.amount = 1", ["undeclared-join"]),
+        ("SELECT 1 AS x FROM orders o, customers c WHERE o.amount = 1", ["many-to-many"]),
         ("SELECT 1 AS x FROM (SELECT customer_id AS k FROM orders) o JOIN customers c "
          "ON o.k = c.customer_id", []),
         ("SELECT 1 AS x FROM orders o JOIN (SELECT p.order_id AS k FROM parcels p JOIN orders q "
@@ -750,7 +677,7 @@ def test_a_new_relationship_in_memory_is_used(job, tmp_path):
     assert not job(source, items="order_items").ok
     contract = dsc.Contract(CONTRACT)
     contract.relate("parcels.order_id", "orders.order_id")
-    dsc.check("jobs:f", contract, items="order_items").assert_ok()
+    assert dsc.check("jobs:f", contract, items="order_items").ok
 
 
 # Binding
@@ -1203,7 +1130,7 @@ def location(request, monkeypatch):
         f'- {{property: location, value: "{request.param}"}}',
     )
     assert text != CONTRACT
-    monkeypatch.setattr(f"{__name__}.CONTRACT", text)
+    monkeypatch.setattr("shop.CONTRACT", text)
     return request.param
 
 
@@ -1530,7 +1457,7 @@ def test_one_join_is_allowed_by_its_columns(job, name):
 def test_part_of_a_join_does_not_allow_it(job):
     allow = {"undeclared-join": {"parcels.order_id = orders.order_id": "by day"}}
     report = job(TWO_JOINS, allow=allow, items="order_items")
-    assert rules(report) == ["undeclared-join", "undeclared-join", "unused-allow"], str(report)
+    assert rules(report) == ["undeclared-join", "many-to-many", "unused-allow"], str(report)
     assert "parcels.order_id = orders.order_id" in report.findings[2].message
 
 
@@ -1546,7 +1473,7 @@ def test_part_of_a_join_does_not_allow_it(job):
 def test_other_joins_are_allowed_by_what_the_report_says(job, join, name):
     source = f"def f(orders: DataFrame, parcels: DataFrame):\n    return {join}\n"
     assert name in job(source).findings[0].message
-    report = job(source, allow={"undeclared-join": {name: "meant"}})
+    report = job(source, allow={"many-to-many": {name: "meant"}})
     assert [f.severity for f in report.findings] == ["allowed"], str(report)
 
 
@@ -1604,3 +1531,13 @@ def test_nothing_reads_storage_or_starts_java(job, monkeypatch):
     monkeypatch.setenv("JAVA_HOME", "/nonexistent")
     monkeypatch.setenv("PATH", "")
     assert job(SHAPES["session in, reads inside"].replace("COLUMN", "amount")).ok
+
+
+def test_subqueries_in_subqueries_are_read_once_each(job):
+    query = "SELECT * FROM orders"
+    for number in range(12):
+        query = f"SELECT * FROM ({query}) x{number}"
+    started = time.monotonic()
+    report = job(f"def f(spark: SparkSession):\n    return spark.sql('{query}')\n")
+    assert report.findings == ()
+    assert time.monotonic() - started < 60  # it took hours when each column read all below it

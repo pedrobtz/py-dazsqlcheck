@@ -7,11 +7,18 @@ ERROR, WARNING, ALLOWED = "error", "warning", "allowed"
 
 # Rules that may be allowed. The others mean that the code is wrong or was not checked, and
 # tracing stops there, so allowing one would pass code that nobody looked at.
-ALLOWABLE = ("undeclared-join", "action", "unknown")
+ALLOWABLE_IN_PART = (
+    "undeclared-join",
+    "many-to-many",
+    "fan-out",
+    "row-loss",
+    "repeated-source",
+)
+ALLOWABLE = (*ALLOWABLE_IN_PART, "action", "unknown")
 
 
 class PartlyCheckedWarning(UserWarning):
-    """A test passed, but part of its function could not be checked."""
+    """A test passed, but part of its function was not checked, or a join may lose rows."""
 
 
 @dataclass(frozen=True)
@@ -64,7 +71,7 @@ class Report:
         return not any(finding.severity == ERROR for finding in self.findings)
 
     def assert_ok(self) -> None:
-        """Fail the test if there is an error. Warn if part of the function was not checked."""
+        """Fail the test if there is an error, and warn if there is a warning."""
         __tracebackhide__ = True
         if not self.ok:
             raise AssertionError(f"\n{self}")
@@ -111,6 +118,6 @@ def allow(findings: list[Finding], reasons: Reasons) -> list[Finding]:
 
 
 def _parts(about: str) -> list[list[str]]:
-    """The equalities of a join, whatever their order and that of their sides."""
+    """The equalities of a join, whatever their order and that of their sides; or a sum."""
     text = " ".join(about.lower().split())
     return sorted(sorted(pair.split(" = ")) for pair in text.split(" and "))

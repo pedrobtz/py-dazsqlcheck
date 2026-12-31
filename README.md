@@ -5,8 +5,7 @@
 Checks the queries your PySpark functions build, in CI, without Spark, Java or
 access to the data.
 
-> **Early days.** Unknown columns, unknown tables and undeclared joins are found.
-> Many-to-many joins and sums that count a row twice are not yet, and nothing is on PyPI.
+> **Early days.** Nothing is on PyPI, and what you check with may still change.
 
 A wrong join in PySpark rarely fails. It returns plausible numbers. dazsqlcheck
 is meant to catch that when the code changes:
@@ -16,8 +15,8 @@ is meant to catch that when the code changes:
    file. You add what Delta does not store: keys, and how tables relate.
 2. **Point a test at your function.** It stays ordinary PySpark, with nothing
    from this package in it.
-3. **CI checks it against the file**: columns that do not exist and joins you
-   never declared, then many-to-many joins and sums that count a row twice.
+3. **CI checks it against the file**: columns that do not exist, joins you never
+   declared, sums that count a row twice, and rows that a join loses.
 
 The [design](.agents/design.md) says how, what was tried so far, and which tools
 do something similar. The [roadmap](.agents/roadmap.md) has the order of work.
@@ -81,8 +80,9 @@ replaced.
 jobs:build_revenue
   bound   orders <- orders (name)
   bound   items <- order_items (test)
-  error   undeclared-join  jobs.py:14
-          no declared relationship covers orders.customer_id = order_items.order_id
+  error   many-to-many  jobs.py:14
+          no declared relationship covers orders.customer_id = order_items.order_id, and
+          neither side is known to have one row for each row of the other
           declared between them: order_items.order_id -> orders.order_id
 ```
 
@@ -92,6 +92,35 @@ other joins of the function are still checked:
 ```python
 meant = {"parcels.order_id = orders.order_id": "parcels has no key yet"}
 dsc.check(parcel_report, contract, allow={"undeclared-join": meant}).assert_ok()
+```
+
+A join can follow a declared relationship and still make a sum count twice:
+
+```python
+orders.join(items, "order_id").groupBy("customer_id").agg(F.sum("amount"))
+```
+
+```text
+  error   fan-out  jobs.py:15
+          sum(amount) reads orders.amount, but the join at jobs.py:14 repeats each orders row
+          once per order_items row, so it counts more than once
+```
+
+Add up `order_items` per order first, and it passes. `sum(qty * amount)`, `max(amount)` and
+`countDistinct("order_id")` were never wrong and are not reported. The other findings of this
+kind, which can be allowed by name too:
+
+| Rule | |
+| --- | --- |
+| `many-to-many` | Neither side of a join has one row for each row of the other |
+| `fan-out` | A sum, average, count of a column or list may hold a value twice |
+| `repeated-source` | Several source rows of a `MERGE` may match one target row |
+| `row-loss` (warning) | An inner join on a key that may be NULL, or a filter that undoes a left join |
+
+Say what one row of the result stands for, and that is checked as well:
+
+```python
+dsc.check(build_revenue, contract, items="order_items", key="customer_id").assert_ok()
 ```
 
 Some joins need no relationship, because they cannot repeat a row: of a table with a group,

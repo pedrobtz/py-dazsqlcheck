@@ -12,7 +12,7 @@ BY_DAY = "the rate is looked up by the day of the order, which is computed"
 
 # Each job, with what `check` needs to be told about it.
 JOBS = {
-    "revenue:order_totals": {},
+    "revenue:order_totals": {"key": "order_id"},
     "revenue:build_daily_revenue": {
         "args": {"start_date": "2026-01-01"},
         "allow": {
@@ -23,36 +23,38 @@ JOBS = {
         },
     },
     "revenue:category_sales": {},
-    "revenue:revenue_vs_payments": {},
+    "revenue:revenue_vs_payments": {"key": "order_id"},
     "customers:segment_at_order": {
         "allow": {
-            "undeclared-join": {
+            "many-to-many": {
                 "orders.customer_id = customer_history.customer_id": "one period of the history holds at any time"
             }
         }
     },
-    "customers:first_and_last_order": {},
+    "customers:first_and_last_order": {"key": "customer_id"},
     "customers:refresh_customer_summary": {},
     "customers:duplicate_accounts": {
         "allow": {
-            "undeclared-join": {
+            "many-to-many": {
                 "last_name (computed) = last_name (computed) and "
                 "initial (computed) = initial (computed) and "
                 "domain (computed) = domain (computed)": "the pairs that look alike are the result"
             }
         }
     },
-    "customers:customers_without_orders": {},
-    "web:sessions": {},
+    "customers:customers_without_orders": {"key": "customer_id"},
+    "web:sessions": {"key": ["visitor_id", "session_no"]},
     "web:campaign_performance": {
         "allow": {
+            "many-to-many": {
+                "web_events.visitor_id = web_events.visitor_id": "only the last click before an order is kept"
+            },
             "undeclared-join": {
-                "web_events.visitor_id = web_events.visitor_id": "only the last click before an order is kept",
                 "campaigns.campaign_id = campaign_id (computed)": "the campaign comes from JSON",
-            }
+            },
         }
     },
-    "web:funnel": {},
+    "web:funnel": {"key": "day"},
     "web:activity_feed": {},
     "stock:reorder_report": {},
     "stock:stock_history": {
@@ -61,6 +63,7 @@ JOBS = {
     },
     "stock:product_attributes": {},
     "finance:vat_report": {
+        "key": "country_name",
         "args": {"month": "2026-03"},
         "allow": {
             "undeclared-join": {
@@ -69,7 +72,7 @@ JOBS = {
             }
         },
     },
-    "finance:refund_rate": {},
+    "finance:refund_rate": {"key": ["sku", "product_name"]},
 }
 
 

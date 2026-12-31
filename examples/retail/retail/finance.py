@@ -27,8 +27,8 @@ def vat_report(spark: SparkSession, month: str) -> DataFrame:
                ROUND(SUM(s.gross * f.rate_to_eur), 2) AS gross_eur,
                ROUND(SUM(s.gross * f.rate_to_eur * n.vat_rate / (1 + n.vat_rate)), 2) AS vat_eur
         FROM sold s
-        JOIN customers c ON c.customer_id = s.customer_id
-        JOIN countries n USING (country_code)
+        LEFT JOIN customers c ON c.customer_id = s.customer_id
+        LEFT JOIN countries n USING (country_code)
         LEFT JOIN fx_rates f ON f.currency = s.currency AND f.rate_date = s.day
         GROUP BY n.country_name
         ORDER BY vat_eur DESC

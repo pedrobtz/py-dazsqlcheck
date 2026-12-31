@@ -1,10 +1,14 @@
 import json
+import textwrap
 from pathlib import Path
 
 import jsonschema
 import pytest
+import shop
 from deltalake import DeltaTable, Field, Schema
 from ruamel.yaml import YAML
+
+import dazsqlcheck as dsc
 
 ODCS = Path(__file__).parent / "odcs" / "odcs-json-schema-v3.2.0.json"
 
@@ -70,3 +74,24 @@ def odcs_errors():
         return [error.message for error in validator.iter_errors(YAML(typ="safe").load(text))]
 
     return errors
+
+
+@pytest.fixture
+def contract():
+    return dsc.Contract(shop.CONTRACT)
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    """Write a module called jobs and return a function that checks one of its functions."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(tmp_path)
+    # Two versions of one size, written in one second, would share their bytecode.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    def write(source, name="f", **options):
+        text = shop.IMPORTS + textwrap.dedent(source)
+        (tmp_path / "jobs.py").write_text(text, encoding="utf-8")
+        return dsc.check(f"jobs:{name}", dsc.Contract(shop.CONTRACT), **options)
+
+    return write

@@ -40,9 +40,11 @@ belongs in `py-actions`, not here.
   that process: binds parameters, calls the function. `report.py`: the result.
 - `layer.py`: `pyspark` without Spark, by changing SQLFrame in place. Only the
   worker may import it, or `readers.py`, the entry points.
-- `plan.py`: reads the queries: unknown columns, what each join compares, and what is
-  known of the rows. `keys.py`: the rules for that, which know nothing of SQL.
-  `tests/test_keys.py` tests the rules and `tests/test_facts.py` the reading, on rows.
+- `plan.py`: reads the queries: unknown columns, what each join compares, what is known of
+  the rows, and from which rows each value comes, for sums that count twice.
+  `keys.py`: the rules for that, which know nothing of SQL.
+  `tests/test_keys.py` tests the rules and `tests/test_facts.py` the reading, on rows;
+  `tests/test_counts.py` has the cases. `tests/shop.py` is the contract they share.
 - `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
 - `examples/retail`: a realistic project. `tests/test_retail.py` plants mistakes in it.
 

@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import inspect
 import pickle
+import re
 import sys
 import traceback
 import types
@@ -33,12 +34,15 @@ def trace(request: Request) -> Result:
         function = _function(request)
         arguments = _bind(function, request, recorder, session, result.bindings)
         if arguments is not None:
-            _outputs(function(**arguments), recorder)
+            returned = function(**arguments)
+            _outputs(returned, recorder)
             for merge in recorder.waiting:
                 with recorder.at(merge._place):
                     recorder.add(
                         "not-checked", ERROR, "a merge without execute() does nothing: not checked"
                     )
+            if key := request.key or _declared_key(function):
+                _check_key(returned, key, recorder, request.name)
             if not (recorder.outputs or recorder.joins or recorder.findings):
                 message = "nothing to check: it returned no DataFrame, and it wrote and joined none"
                 recorder.findings.append(Finding("not-checked", ERROR, message))
@@ -145,6 +149,41 @@ def _outputs(value: Any, recorder: Recorder) -> None:
     elif isinstance(value, list | tuple):
         for item in value:
             _outputs(item, recorder)
+
+
+def _declared_key(function: Any) -> tuple[str, ...]:
+    """The columns that ``-> Annotated[DataFrame, "key:a, b"]`` names."""
+    annotation, tags = inspect.signature(function).return_annotation, []
+    if isinstance(annotation, str):
+        try:
+            annotation = eval(annotation, getattr(function, "__globals__", {}))
+        except Exception:  # a name imported for type checkers only
+            tags = re.findall(r"""["'](key:[^"']*)["']""", annotation)
+    if typing.get_origin(annotation) is typing.Annotated:
+        tags = [t for t in typing.get_args(annotation)[1:] if isinstance(t, str)]
+    found = next((t[4:] for t in tags if t.startswith("key:")), "")
+    return tuple(name.strip() for name in found.split(",") if name.strip())
+
+
+def _check_key(returned: Any, key: tuple[str, ...], recorder: Recorder, function: str) -> None:
+    """Report a result that may have two rows with one value in these columns."""
+    if not isinstance(returned, DataFrame):
+        message = f"{function} should have a key, and returns no single DataFrame to look at"
+        recorder.findings.append(Finding("not-checked", ERROR, message))
+        return
+    relation = recorder.read(returned.expression, record=False)
+    names, columns = [name.lower() for name in key], ", ".join(key)
+    for name in key:
+        if name.lower() not in [output.name.lower() for output in relation]:
+            recorder.findings.append(
+                Finding("unknown-column", ERROR, f"the result has no column {name}, of its key")
+            )
+            return
+    if relation.facts.unique(names, names):
+        recorder.proven.append(f"the result has one row per {columns}")
+        return
+    message = f"the result may have several rows with one value of {columns}, or with NULL in it"
+    recorder.findings.append(Finding("output-key", ERROR, message))
 
 
 def _explain(error: BaseException, recorder: Recorder) -> None:
