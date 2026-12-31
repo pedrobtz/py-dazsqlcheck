@@ -1,6 +1,8 @@
 # dazsqlcheck
 
 [![CI](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/dazsqlcheck)](https://pypi.org/project/dazsqlcheck/)
+[![Python](https://img.shields.io/pypi/pyversions/dazsqlcheck)](https://pypi.org/project/dazsqlcheck/)
 
 Checks the queries your PySpark functions build, in CI, without Spark, Java or
 access to the data.
@@ -23,8 +25,8 @@ Documentation: <https://pedrobtz.github.io/py-dazsqlcheck/>.
 ## Installation
 
 ```sh
-pip install dazsqlcheck          # to check code, in CI too
-pip install "dazsqlcheck[init]"  # to copy schemas from Delta tables, and test keys on them
+pip install dazsqlcheck          # checks code
+pip install "dazsqlcheck[init]"  # also reads Delta tables
 ```
 
 It needs Python 3.11 or later.
