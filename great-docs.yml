@@ -1,0 +1,59 @@
+# Great Docs configuration: https://posit-dev.github.io/great-docs/
+# The site's home page is README.md; guide pages live in user_guide/.
+
+display_name: dazsqlcheck
+parser: numpy
+dynamic: true
+site_url: https://pedrobtz.github.io/py-dazsqlcheck/
+github_style: icon
+
+authors:
+  - name: pedrobtz
+    role: Author
+    github: pedrobtz
+
+user_guide:
+  - section: Guide
+    contents:
+      - get-started.qmd
+      - describe-tables.qmd
+      - check-functions.qmd
+      - results-and-writes.qmd
+      - libraries.qmd
+      - check-folders.qmd
+  - section: Look up
+    contents:
+      - findings.qmd
+      - command-line.qmd
+
+reference:
+  - title: Check
+    desc: Run a function on empty tables, and judge its queries.
+    contents:
+      - check
+      - infer
+      - Report
+      - Finding
+      - PartlyCheckedWarning
+  - title: Contract
+    desc: Read the file that describes the tables, add keys and relationships, and save it.
+    contents:
+      - load_contract
+      - Contract
+      - Table
+      - Column
+      - Key
+      - Relationship
+  - title: Store
+    desc: Copy schemas from Delta tables, and test what is declared on their rows.
+    contents:
+      - init_contract
+      - compare_contract
+      - verify_contract
+      - Evidence
+  - title: Errors
+    desc: What the package raises on purpose.
+    contents:
+      - DazsqlcheckError
+      - ContractError
+      - StoreError

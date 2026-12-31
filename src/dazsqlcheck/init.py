@@ -24,18 +24,30 @@ def init_contract(
     storage_options: Mapping[str, str] | None = None,
     reader: str | None = None,
 ) -> tuple[Contract, list[str]]:
-    """Copy the schemas of Delta tables into the contract at ``path``, and save it.
+    """Copy the schemas of Delta tables into a contract, and save it.
 
-    ``tables`` holds table paths, or names with their paths. A path without a name is
-    called after its last folder. With none, it takes every table of the contract that has a
-    location. Tables that the file already has are brought up to date, and the rest of the file
-    stays. If any table cannot be read, nothing is written.
+    Tables that the file already has are brought up to date, and the rest of the file stays. If
+    any table cannot be read, nothing is written.
 
-    ``reader`` is the ``module.function`` of a library that opens a table by its own name or
-    location, which ``tables`` then holds. It is called in a real Spark session, for the
-    columns of what it returns.
+    Parameters
+    ----------
+    tables
+        Table paths, or names with their paths. A path without a name is called after its last
+        folder. With none, every table of the contract that has a location.
+    path
+        The contract file. It is made if there is none.
+    storage_options
+        Options for the storage, as `deltalake` takes them. Without any, Azure is opened with the
+        ``AZURE_`` environment variables or the sign-in of the Azure CLI.
+    reader
+        The ``module.function`` of a library that opens a table by its own name or location,
+        which ``tables`` then holds. It is called in a real Spark session, for the columns of
+        what it returns.
 
-    Returns the contract and a list of what changed.
+    Returns
+    -------
+    tuple of Contract and list of str
+        The contract, and what changed.
     """
     target = Path(path)
     if target.exists():
@@ -61,9 +73,19 @@ def compare_contract(
     storage_options: Mapping[str, str] | None = None,
     reader: str | None = None,
 ) -> list[str]:
-    """List how stored tables differ from the contract at ``path``. Writes nothing.
+    """List how stored tables differ from a contract. Writes nothing.
 
-    The arguments are those of `init_contract`.
+    Parameters
+    ----------
+    path
+        The contract file.
+    tables, storage_options, reader
+        As in `init_contract()`.
+
+    Returns
+    -------
+    list of str
+        The differences. Empty if there are none.
     """
     contract = load_contract(path)
     named = _named(tables, contract, reader)

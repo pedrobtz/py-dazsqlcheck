@@ -214,7 +214,7 @@ def retail(spark: Any) -> Iterator[str]:
     from pyspark.sql import DataFrame, SparkSession
 
     import dazsqlcheck as dsc
-    from dazsqlcheck.check import Function, Request, _trace
+    from dazsqlcheck.checks import Function, Request, _trace
 
     os.chdir(RETAIL)
     sys.path[:0] = [str(RETAIL), str(RETAIL / "tests")]

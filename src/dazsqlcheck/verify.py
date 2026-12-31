@@ -49,13 +49,31 @@ def verify_contract(
     sample: int | None = None,
     allow_orphans: bool = False,
 ) -> tuple[Contract, list[Evidence]]:
-    """Test on the data what the contract at ``path`` declares of its stored tables.
+    """Test on the data what a contract declares of its stored tables.
 
     That is its keys, its relationships, and the columns it says are required where the store
     does not enforce it. If everything holds, the date is recorded in the file, for reports to
-    show. ``sample`` reads that many rows of each table: it can refute, and never confirms, so
-    it records nothing. ``locations`` says where to read a table, if not at its first location
-    in the contract. ``allow_orphans`` accepts rows that point at no row, unless all of them do.
+    show.
+
+    Parameters
+    ----------
+    path
+        The contract file.
+    locations
+        Where to read a table, if not at its first location in the contract.
+    storage_options
+        Options for the storage, as `deltalake` takes them. Without any, Azure is opened with the
+        ``AZURE_`` environment variables or the sign-in of the Azure CLI.
+    sample
+        Read only that many rows of each table. This can refute, and never confirms, so nothing
+        is recorded.
+    allow_orphans
+        Accept rows that point at no row, unless all of a table do.
+
+    Returns
+    -------
+    tuple of Contract and list of Evidence
+        The contract, and what the rows say of each thing declared.
     """
     contract = load_contract(path)
     store = _Store(contract, locations, storage_options, sample)

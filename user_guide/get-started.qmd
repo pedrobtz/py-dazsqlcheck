@@ -1,0 +1,129 @@
+---
+title: Get started
+---
+
+This page checks one function, from nothing to a passing test. It needs no Spark, no Java and
+no data.
+
+```sh
+pip install dazsqlcheck pytest
+```
+
+## Describe two tables
+
+Customers place orders, and an order has several lines. Save this as `contract.yaml`:
+
+```yaml
+apiVersion: v3.2.0
+kind: DataContract
+id: shop
+version: 1.0.0
+status: active
+schema:
+  - name: orders
+    properties:
+      - {name: order_id, physicalType: bigint, primaryKey: true}
+      - {name: customer_id, physicalType: bigint}
+      - {name: shipping, physicalType: "decimal(18,2)"}
+  - name: order_items
+    properties:
+      - name: order_id
+        physicalType: bigint
+        primaryKey: true
+        primaryKeyPosition: 1
+        relationships: [{type: foreignKey, to: orders.order_id}]
+      - {name: line_no, physicalType: int, primaryKey: true, primaryKeyPosition: 2}
+      - {name: price, physicalType: "decimal(18,2)"}
+```
+
+For real tables you need not type the columns: a command
+[copies them from Delta](describe-tables.qmd), and you add the keys and relationships.
+
+## Write a job
+
+This one adds up what each customer paid. Save it as `jobs.py`:
+
+```python
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+
+
+def spent(orders: DataFrame, order_items: DataFrame) -> DataFrame:
+    return (
+        orders.join(order_items, "order_id")
+        .groupBy("customer_id")
+        .agg(
+            F.sum("price").alias("goods"),
+            F.sum("shipping").alias("shipping"),
+        )
+    )
+```
+
+It runs, and its numbers look plausible.
+
+## Check it
+
+Save this as `test_jobs.py`, and run `pytest`:
+
+```python
+import dazsqlcheck as dsc
+from jobs import spent
+
+contract = dsc.load_contract("contract.yaml")
+
+
+def test_spent():
+    dsc.check(spent, contract, key="customer_id").assert_ok()
+```
+
+The test fails:
+
+```text
+jobs:spent
+  bound   orders <- orders (name)
+  bound   order_items <- order_items (name)
+  error   fan-out  jobs.py:9
+          sum(shipping) reads orders.shipping, but the join at jobs.py:7 repeats each orders row once per order_items row, so it counts more than once
+  proven  join jobs.py:7  order_items.order_id -> orders.order_id, declared
+  proven  the result has one row per customer_id
+  Keys and relationships are those of the contract, never tested on the data.
+1 error, 0 warnings
+```
+
+An order with three lines has its shipping counted three times. `price` belongs to a line, so its
+sum is right and is not reported. The last lines say what was shown to hold, given that the
+contract is true.
+
+If `import pyspark` fails where you run this, pass `"jobs:spent"` as text in place of the function.
+The checks bring their own `pyspark`.
+
+## Correct it
+
+Bring the lines to one row per order before the join:
+
+```python
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+
+
+def spent(orders: DataFrame, order_items: DataFrame) -> DataFrame:
+    goods = order_items.groupBy("order_id").agg(F.sum("price").alias("goods"))
+    return (
+        orders.join(goods, "order_id")
+        .groupBy("customer_id")
+        .agg(
+            F.sum("goods").alias("goods"),
+            F.sum("shipping").alias("shipping"),
+        )
+    )
+```
+
+The test passes. It also shows that the result has one row per `customer_id`, which `key` asked
+for. From now on, a change that breaks either fails in CI.
+
+## Where to go next
+
+- [Describe your tables](describe-tables.qmd): copy the schemas of Delta tables, and test keys on
+  the data.
+- [Check your functions](check-functions.qmd): parameters, and findings you accept for a reason.
+- [What is reported](findings.qmd): every finding, with an example and its correction.

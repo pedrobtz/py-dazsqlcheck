@@ -1,0 +1,42 @@
+---
+title: Results and writes
+---
+
+A test can also say what a function should return, and what it may write.
+
+## Compare a result
+
+`returns` compares the result with a table of the contract: its columns, their types and its
+key. The function may say so itself, by `-> Annotated[DataFrame, "table:totals"]`.
+
+```python
+def test_per_customer():
+    dsc.check(per_customer, contract, returns="totals").assert_ok()
+
+
+def test_by_country():
+    dsc.check(by_country, contract, totals=per_customer).assert_ok()
+```
+
+The second function takes the result of the first. If the first declares its result in its
+annotation, that is what the second gets, so each mistake is reported where it is made.
+
+## Describe a result
+
+A result that no store holds is a table with `physicalType: function`. This prints one to read,
+correct and add to the contract:
+
+```sh
+dazsqlcheck infer jobs:per_customer -c contracts/sales.odcs.yaml --name totals
+```
+
+## Writes
+
+What a function writes to a table of the contract is compared with that table without being
+asked. `writes={"/tmp/staging": "orders"}` names the table for another target.
+
+## Types
+
+Types follow Spark's rules. CI compares them, the names that are refused and the keys that are
+followed with what Spark 4.3 does. A type that is not certain, such as that of
+`amount * 1.19` in SQL, gives a warning; a `cast` in the code settles it.

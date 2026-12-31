@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from dazsqlcheck import layer, readers
-from dazsqlcheck.check import Function, Request, Result
+from dazsqlcheck.checks import Function, Request, Result
 from dazsqlcheck.layer import DataFrame, Recorder, Session, is_code, open_table, shorten
 from dazsqlcheck.model import Column, Key, Table, find_table
 from dazsqlcheck.outputs import differences, repeats

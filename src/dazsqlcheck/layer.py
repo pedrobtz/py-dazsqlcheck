@@ -24,7 +24,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Tokenizer
 
 from dazsqlcheck import keys
-from dazsqlcheck.check import Step
+from dazsqlcheck.checks import Step
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
 from dazsqlcheck.outputs import differences
 from dazsqlcheck.plan import (

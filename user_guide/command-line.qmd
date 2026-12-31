@@ -1,0 +1,53 @@
+---
+title: Command line
+---
+
+`dazsqlcheck` is installed with the package. `dazsqlcheck COMMAND --help` lists the options of a
+command.
+
+| Command | | Runs your code | Reads the store |
+| --- | --- | --- | --- |
+| `init` | Copy the schemas of Delta tables into a contract, or compare them | no | schemas; rows with `--test-keys` |
+| `verify` | Test the declared keys and relationships on the data | no | rows |
+| `list` | List the functions that `check` would check, and their tables | no | no |
+| `check` | Check the functions of files and folders | yes | no |
+| `explain` | Show what one row stands for after each step of a function | yes | no |
+| `infer` | Print what a function returns, as an entry for the contract | yes | no |
+
+`init` and `verify` need `pip install "dazsqlcheck[init]"`. With `--reader`, `init` calls that
+function of your library, in a Spark session.
+
+## Naming functions
+
+`check` and `list` take files, folders and functions. A function is `FILE::FUNCTION` or
+`MODULE:FUNCTION`:
+
+```sh
+dazsqlcheck check src
+dazsqlcheck check src/jobs.py::spent --run
+dazsqlcheck check jobs:spent --run
+```
+
+Without any, they take the paths and functions of the [settings](check-folders.qmd).
+
+## Exit status
+
+| | |
+| --- | --- |
+| `0` | Nothing is wrong |
+| `1` | An error was found, or a warning with `--strict`; a table differs; a key does not hold |
+| `2` | Nothing could be done: a wrong option, contract or setting, or no function was found |
+
+## Settings
+
+They stand under `[tool.dazsqlcheck]` in the nearest `pyproject.toml`. Paths are relative to its
+folder, and a setting that does not exist is an error.
+
+| Setting | |
+| --- | --- |
+| `contract` | The contract file, in place of `-c` |
+| `paths` | The files and folders that `check` and `list` take if none is named |
+| `run` | `true` agrees that your code is imported and run, in place of `--run` |
+| `baseline` | A file of [known findings](check-folders.qmd), in place of `--baseline` |
+| `functions."module:function"` | Options as in `check()`: `tables`, `args`, `allow`, `key`, `returns`, `writes` |
+| `readers`, `writers` | [Functions of a library](libraries.qmd) that open or write tables |

@@ -23,6 +23,12 @@ uv run ruff format .     # format
 uv build --clear         # sdist and wheel into dist/
 ```
 
+The website, with Quarto installed, into `great-docs/_site`:
+
+```sh
+uv run --frozen --isolated --python 3.13 --with great-docs==0.17.0 great-docs build
+```
+
 With Java 17 or later, compare with real Spark (3 minutes; name a part to run only that):
 
 ```sh
@@ -44,7 +50,7 @@ tests run on every project belongs in `py-actions`, not here.
 - `delta.py`: the only module that touches storage. `init.py`: `init`, `--diff`, `--reader` and
   the guesses. `verify.py`: tests keys on the rows, declared or guessed. `types.py`: Spark type
   names.
-- `check.py`: `check()`, which starts a process for each function. `worker.py`:
+- `checks.py`: `check()`, which starts a process for each function. `worker.py`:
   that process: binds parameters, calls the function. `report.py`: the result.
 - `folders.py`: the command line's `list` and `check` over a project. `discover.py`: functions and
   comments, from source alone. `project.py`: the settings. `baseline.py`: known findings.
@@ -59,7 +65,10 @@ tests run on every project belongs in `py-actions`, not here.
   `tests/spark_says.py`; run it by hand when a case is added. `outputs.py`: compares a result or a
   write with a table of the contract.
 - `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
-- `docs/findings.md`: every rule with examples, which `tests/test_docs.py` runs.
+- The website is `great-docs.yml` (what the reference lists), `user_guide/*.qmd`, the docstrings,
+  and `README.md` as its front page. `docs.yml` publishes it to GitHub Pages. `tests/test_docs.py`
+  runs the examples of `findings.qmd`, which has every rule, and of `get-started.qmd`. A new
+  public name, page, command or setting has to be added there.
 - `examples/retail`: a realistic project. `tests/test_retail.py` plants mistakes in it.
 
 ## Rules

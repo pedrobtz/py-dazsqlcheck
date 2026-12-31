@@ -1,4 +1,6 @@
-# What is reported
+---
+title: What is reported
+---
 
 An error fails the test, or the command. A warning does not, except with `--strict`. Each rule
 below has code that is reported and, after it, the code that is not. The tests of this repository

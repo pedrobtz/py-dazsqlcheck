@@ -27,7 +27,8 @@
   under `[tool.dazsqlcheck]`. `list` shows them and their tables without running code, and
   `explain` what one row stands for after each step. There is JSON output and a baseline of
   known findings.
-- `docs/findings.md` lists every finding, with an example and its correction.
+- A website, <https://pedrobtz.github.io/py-dazsqlcheck/>, with a guide, every finding with an
+  example and its correction, and a reference.
 - A name that a `SELECT` gives is not known in its own `WHERE`, as in Spark.
 - The columns of a `pivot` may be NULL, counts too, and are not equal to each other.
 - A comment, `# dazsqlcheck: allow[rule] reason`, allows a finding on its line or the next.

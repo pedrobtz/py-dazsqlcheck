@@ -2,7 +2,7 @@
 
 from importlib.metadata import version
 
-from dazsqlcheck.check import check, infer
+from dazsqlcheck.checks import check, infer
 from dazsqlcheck.contract import Contract, load_contract
 from dazsqlcheck.errors import ContractError, DazsqlcheckError, StoreError
 from dazsqlcheck.init import compare_contract, init_contract
