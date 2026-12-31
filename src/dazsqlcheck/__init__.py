@@ -2,7 +2,7 @@
 
 from importlib.metadata import version
 
-from dazsqlcheck.check import check
+from dazsqlcheck.check import check, infer
 from dazsqlcheck.contract import Contract, load_contract
 from dazsqlcheck.errors import ContractError, DazsqlcheckError, StoreError
 from dazsqlcheck.init import init_contract
@@ -25,6 +25,7 @@ __all__ = [
     "Table",
     "__version__",
     "check",
+    "infer",
     "init_contract",
     "load_contract",
 ]

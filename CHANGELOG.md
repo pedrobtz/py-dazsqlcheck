@@ -17,6 +17,15 @@
   allowed by its join or its sum.
 - `check(key=...)`, or `-> Annotated[DataFrame, "key:a, b"]` on the function, states the key
   that the result should have.
+- `check(returns="totals")`, or `-> Annotated[DataFrame, "table:totals"]`, compares a result with
+  a table of the contract: columns, types and keys. What is written to a table of the contract
+  is compared with it too, and `writes={...}` names the table for any other target.
+- A parameter can take the result of another function: `check(by_country, totals=per_customer)`.
+  If that function declares its result, the declaration counts, and not what it does today.
+- `dazsqlcheck infer` and `infer()` print what a function returns as an entry for the contract.
+- Types of expressions follow Spark's rules, decimals included, and are not guessed.
+- A join of a text column with one of another type is an error.
+- A field of a list of structs has the type of a list.
 - SQL with subqueries inside subqueries is read in no time. Five levels took half a minute.
 - `DataFrame.agg({"column": "sum"})` works.
 - A join or merge on several conditions in one text, as `F.expr("a.x = b.x AND a.y = b.y")`, is

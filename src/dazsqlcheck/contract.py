@@ -252,6 +252,32 @@ def load_contract(path: str | os.PathLike[str]) -> Contract:
         raise ContractError(f"{path}: {error}") from error
 
 
+def describe(table: Table) -> str:
+    """A table that a function returns, as an entry for the ``schema`` of a contract."""
+    primary = next((key.columns for key in table.keys if key.strict), ())
+    entry: dict[str, Any] = {"name": table.name, "physicalType": "function", "properties": []}
+    unknown = []
+    for column in table.columns:
+        item = _new_property(column)
+        if column.type is None:
+            del item["physicalType"]
+            unknown.append(column.name)
+        if column.name in primary:
+            item["primaryKey"] = True
+            item["primaryKeyPosition"] = primary.index(column.name) + 1
+        entry["properties"].append(item)
+    file = YamlText()
+    file.data = [entry]
+    notes = [
+        f"# The type of {name} is not known. A cast in the function settles it.\n"
+        for name in unknown
+    ]
+    if not primary:
+        found = next((f"One row per {', '.join(k.columns)}, but NULL" for k in table.keys), "")
+        notes.append(f"# {found or 'No key was found'}{' may be among them' if found else ''}.\n")
+    return "".join(notes) + file.text()
+
+
 def _new_property(column: Column) -> dict[str, Any]:
     entry: dict[str, Any] = {"name": column.name, "physicalType": column.type}
     if not column.nullable:
@@ -332,8 +358,9 @@ def _read_table(entry: dict[str, Any], servers: list[dict[str, Any]]) -> Table:
     unique: dict[frozenset[str], Key] = {}
     for key in keys:
         unique.setdefault(frozenset(key.columns), key)
+    stored = entry.get("physicalType") != "function"
     locations = _custom(entry, "location")
-    if not locations:
+    if stored and not locations:
         paths = [server.get("location") for server in servers]
         locations = [p.replace("{model}", name) for p in paths if "{model}" in str(p)]
     return Table(
@@ -342,6 +369,7 @@ def _read_table(entry: dict[str, Any], servers: list[dict[str, Any]]) -> Table:
         tuple(unique.values()),
         tuple(locations),
         tuple(_aliases(entry, servers)),
+        stored,
     )
 
 

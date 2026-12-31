@@ -188,10 +188,20 @@ def test_a_field_that_cannot_be_checked_is_reported(job):
     report = job(
         """
         def f(orders: DataFrame):
-            return orders.withColumn("s", F.struct("amount")).select("s.nope")
+            s = F.expr("from_json(`Ship Mode`, schema_of_json('{}'))")
+            return orders.withColumn("s", s).select("s.nope")
         """
     )
     assert rules(report) == ["unknown"], str(report)
+
+
+def test_a_field_of_a_struct_made_in_the_job(job):
+    source = """
+        def f(orders: DataFrame):
+            return orders.withColumn("s", F.struct("amount")).select("s.NAME")
+        """
+    assert job(source.replace("NAME", "amount")).findings == ()
+    assert rules(job(source.replace("NAME", "nope"))) == ["unknown-column"]
 
 
 def test_functions_and_types_imported_by_name(job):
@@ -444,7 +454,6 @@ UNDECLARED = {
 # Of these, the ones in which a row of either side may meet several of the other
 REPEATING = (
     "half a composite key",
-    "computed column",
     "cast",
     "or",
     "inequality",
@@ -535,7 +544,7 @@ MORE_PER_VALUE = {
     "exploded with stack": "b = orders.groupBy('customer_id').count()"
     ".selectExpr('customer_id', 'stack(2, 1, 2) as v')\n    return orders.join(b, 'customer_id')",
     "joined to more rows": "b = orders.groupBy('customer_id').count().alias('g').join(orders.alias('o'),"
-    " F.col('g.count') == F.col('o.order_id')).select('g.customer_id')\n"
+    " F.col('g.count') == F.col('o.customer_id')).select('g.customer_id')\n"
     "    return orders.join(b, 'customer_id')",
     "ranked with ties": "w = Window.partitionBy('customer_id').orderBy('order_date')\n"
     "    b = orders.withColumn('n', F.rank().over(w)).filter('n = 1').drop('n')\n"
@@ -1057,8 +1066,8 @@ def test_the_type_of_an_expression_is_not_made_up(job):
     report = job(
         """
         def f(orders: DataFrame):
-            total = orders.agg(F.sum("amount").alias("s"))
-            assert dict(total.dtypes)["s"] == "unknown"
+            total = orders.agg(F.sum("amount").alias("s"), F.expr("sum(amount * 1.5)").alias("t"))
+            assert total.dtypes == [("s", "decimal(28,2)"), ("t", "unknown")]
             return total
         """
     )
@@ -1520,11 +1529,6 @@ def test_a_function_imported_with_real_pyspark(job, tmp_path, monkeypatch, contr
 def test_functions_that_cannot_be_checked(contract, target):
     with pytest.raises((TypeError, ValueError)):
         dsc.check(target, contract)
-
-
-def test_later_options_are_refused_and_not_taken_for_parameters(contract):
-    with pytest.raises(TypeError, match="returns"):
-        dsc.check("jobs:f", contract, returns="orders")
 
 
 def test_nothing_reads_storage_or_starts_java(job, monkeypatch):

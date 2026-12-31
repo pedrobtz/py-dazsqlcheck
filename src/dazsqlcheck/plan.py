@@ -23,6 +23,8 @@ from sqlglot.schema import MappingSchema
 from dazsqlcheck import keys
 from dazsqlcheck.keys import NOTHING, Facts, Key, Pair
 from dazsqlcheck.model import Relationship
+from dazsqlcheck.results import common, result_type
+from dazsqlcheck.types import normalise
 
 _NAMED = re.compile(r"(?:Unknown column: |Column )[`'\"]*(?P<name>[^`'\"]+?)[`'\"]*(?:$| |\.)")
 _JOIN = "dazsqlcheck_join"
@@ -49,6 +51,11 @@ _PLACES = (
 _PLACE_NAMES = ("row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag",
                 "lead", "first_value", "last_value", "nth_value")  # fmt: skip
 _CALLS = (exp.AggFunc, exp.Anonymous, exp.WithinGroup)
+# These are never NULL, whatever they are given.
+_VALUED = (
+    exp.Count, exp.CountIf, exp.ApproxDistinct, exp.ArrayAgg, exp.ArrayUniqueAgg, exp.Rank,
+    exp.DenseRank, exp.Is, exp.NullSafeEQ, exp.CurrentDate, exp.CurrentTimestamp, exp.Struct,
+)  # fmt: skip
 _BY_CHANCE = (exp.Rand, exp.Randn, exp.Uuid)
 
 
@@ -152,6 +159,7 @@ class Equality:
     right: Origin | None
     names: tuple[str, str]
     nullable: tuple[bool, bool] = (True, True)  # whether each may be NULL before the join
+    types: tuple[str | None, str | None] = (None, None)
 
 
 @dataclass(frozen=True)
@@ -292,12 +300,14 @@ class Plans:
         name = join.this.alias_or_name
         found = []
         for _, sides in _equalities(joined.parts, name):
-            left, right = (rows.output(side).origin for side in sides)
+            left, right = map(rows.output, sides)
             nullable = tuple(
                 _value(side) not in facts.required
                 for side, facts in zip(sides, (joined.left, joined.right), strict=True)
             )
-            found.append(Equality(left, right, (_name(sides[0]), _name(sides[1])), nullable))
+            names = _name(sides[0]), _name(sides[1])
+            types = left.type, right.type
+            found.append(Equality(left.origin, right.origin, names, nullable, types))
         self.watcher.joined(
             Join(
                 join.meta[_JOIN],
@@ -582,8 +592,6 @@ def _columns(rows: _Rows) -> list[Output]:
             result += [Output(a.name, rows=behind) for a in column.aliases]
             continue
         found = rows.output(value)
-        if isinstance(value, exp.Dot) and (kind := _type_of(value, rows.scope, rows.known)):
-            found = Output("", None, kind.sql("spark").lower())
         kept = rows.columns.get(_value(value)) if rows.group is None else None
         missing = kept.missing if kept else None
         result.append(Output(column.alias_or_name, found.origin, found.type, behind, missing))
@@ -679,6 +687,7 @@ def _selected(scope: Scope, known: _Known, watch: Plans | None = None) -> Relati
         | {row: rows.totals.get(row, row) for row in behind},
         [name for name, value in single.items() if _constant(value)],
     )
+    facts = keys.where(facts, required=[n for n, value in single.items() if _never_null(value)])
     result = Relation(outputs, facts, {r: why for r, why in rows.repeated.items() if r in behind})
     if distinct := query.args.get("distinct"):
         plain = len(single) == len(names) and "*" not in names
@@ -907,6 +916,17 @@ def _constant(value: exp.Expression) -> str | None:
     return None
 
 
+def _never_null(value: exp.Expression) -> bool:
+    """Whether a value that is no column always has a value itself."""
+    if isinstance(value, exp.Paren | exp.Alias):
+        return _never_null(value.this)
+    if isinstance(value, exp.Window):
+        return isinstance(value.this, _VALUED)
+    if isinstance(value, exp.Coalesce):
+        return any(_never_null(part) for part in (value.this, *value.expressions))
+    return isinstance(value, _VALUED) or _constant(value) is not None
+
+
 def _means_one(kind: str | None, constant: str | None) -> bool:
     """Whether one value of a type equals the constant. As text, both '1' and '01' equal 1."""
     if kind is None or constant is None:
@@ -977,7 +997,7 @@ def _either(left: Output, right: Output) -> Output:
     return Output(
         left.name,
         replace(a, instance=("union",)) if same else None,
-        left.type if left.type == right.type else None,
+        common(left.type, right.type),
     )
 
 
@@ -985,11 +1005,12 @@ def _output(value: exp.Expression, scope: Scope, known: _Known) -> Output:
     """What is known of a value: something for a bare column, nothing for anything else."""
     if isinstance(value, exp.Anonymous) and value.name.lower() == "from_json":
         return Output("", None, _json_type(value))
-    if isinstance(value, exp.Cast):
-        return Output("", None, value.to.sql("spark").lower())
-    if _numbers(value):
-        return Output("", None, "int")
-    if not isinstance(value, exp.Column) or value.name == "*":
+    if isinstance(value, exp.Dot | exp.Bracket):
+        kind = _type_of(value, scope, known)
+        return Output("", None, normalise(kind.sql("spark")) if kind else None)
+    if not isinstance(value, exp.Column):
+        return Output("", None, result_type(value, lambda part: _output(part, scope, known).type))
+    if value.name == "*":
         return Output("")
     found = [output for output in _source(value.table, scope, known) if output.name == value.name]
     if len(found) != 1:
@@ -1007,36 +1028,40 @@ def _json_type(value: exp.Anonymous) -> str | None:
     if not isinstance(given, exp.Literal) or not given.is_string:
         return None
     text = given.this.strip()
-    return text if text.split("<")[0].lower() in ("struct", "array", "map") else f"struct<{text}>"
+    if text.split("<")[0].lower() not in ("struct", "array", "map"):
+        text = f"struct<{text}>"
+    kind = _parsed(text)
+    return None if kind.is_type("unknown") else normalise(kind.sql("spark"))
 
 
 def _type_of(value: exp.Expression, scope: Scope, known: _Known) -> exp.DataType | None:
     """The type of a column or of a field in it, if known. A field that is not there raises."""
     if isinstance(value, exp.Paren):
         return _type_of(value.this, scope, known)
-    if isinstance(value, exp.Column):
+    if not isinstance(value, exp.Dot | exp.Bracket):
         name = _output(value, scope, known).type
         return _parsed(name) if name else None
-    if not isinstance(value, exp.Dot | exp.Bracket):
-        return None
     kind = _type_of(value.this, scope, known)
     if kind is None or not kind.expressions:
         return None
     if kind.is_type("map"):
         return kind.expressions[1]
-    name = _field(value)
+    name, in_list = _field(value), False
     if kind.is_type("array"):
         # A field of an array of structs is an array of that field.
         inner = kind.expressions[0]
         if name is None or not inner.is_type("struct"):
             return inner
-        kind = inner
+        kind, in_list = inner, True
     if not kind.is_type("struct") or name is None:
         return None
     fields = {field.name.lower(): field.args.get("kind") for field in kind.expressions}
     if name.lower() not in fields:
         raise Unresolved(name, list(fields), False)
-    return fields[name.lower()]
+    found = fields[name.lower()]
+    if found is None or not in_list:
+        return found
+    return exp.DataType(this=exp.DType.ARRAY, expressions=[found.copy()], nested=True)
 
 
 def struct_fields(kind: str | None, path: list[str]) -> tuple[bool, list[str] | None]:

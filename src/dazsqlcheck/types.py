@@ -62,11 +62,12 @@ def from_delta(kind: str | dict[str, Any]) -> str:
         case "map":
             return f"map<{from_delta(kind['keyType'])},{from_delta(kind['valueType'])}>"
         case "struct":
-            fields = (f"{_quoted(f['name'])}:{from_delta(f['type'])}" for f in kind["fields"])
+            fields = (f"{field_name(f['name'])}:{from_delta(f['type'])}" for f in kind["fields"])
             return f"struct<{','.join(fields)}>"
         case other:
             raise ValueError(f"unknown Delta type {other!r}")
 
 
-def _quoted(name: str) -> str:
+def field_name(name: str) -> str:
+    """Write the name of a struct's field, in backticks if it needs them."""
     return name if re.fullmatch(r"[A-Za-z_]\w*", name) else "`" + name.replace("`", "``") + "`"

@@ -34,6 +34,7 @@ class Table:
     keys: tuple[Key, ...] = ()
     locations: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
+    stored: bool = True  # False for what a function returns, which no code can read by name
 
     def column(self, name: str) -> Column | None:
         """Return the column of this name, or None."""

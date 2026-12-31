@@ -13,6 +13,7 @@ ALLOWABLE_IN_PART = (
     "fan-out",
     "row-loss",
     "repeated-source",
+    "join-type",
 )
 ALLOWABLE = (*ALLOWABLE_IN_PART, "action", "unknown")
 
