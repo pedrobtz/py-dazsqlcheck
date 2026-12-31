@@ -98,3 +98,8 @@ One pull request each.
   that the tests run. The built wheel checks a function without PySpark installed. A tag
   publishes only if it is the package's version. Publishing itself is the maintainer's
   decision, after a trusted publisher is set up on PyPI.
+
+- **Website** (2026-12-31, a pull request of its own before publishing). As `py-dazdiff`'s:
+  `great-docs` builds it from the README, `user_guide/` and the docstrings, on every pull
+  request, and `main` publishes it to GitHub Pages. The tests run the walkthrough and the
+  examples of the findings, and fail if a page, public name, command or setting is missing.

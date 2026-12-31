@@ -101,20 +101,41 @@ def check(
 ) -> Report:
     """Run a function on empty stand-ins for its tables, and check the queries it builds.
 
-    ``function`` is a function defined at the top of a module, or ``"module:function"``, which
-    does not import the module here. Name the table of each DataFrame parameter as a keyword,
-    or in ``tables``; or give another function, whose result it takes. ``args`` gives values to other parameters. ``allow`` maps a rule to the
-    reason why its findings are accepted. For a rule about joins or sums it may map single ones to
-    reasons, each named as the report writes it: ``{"a.x = b.y": "reason"}``. ``key`` names the
-    columns of which the result has to have one row per value, and ``returns`` a table of the
-    contract that the result has to match in columns, types and keys. The function may say so too,
-    by ``-> Annotated[DataFrame, "key:a, b"]`` or ``"table:name"``. What is written to a table of the
-    contract is compared with it; ``writes`` names the table for any other path or name.
-
-    A comment on the line of a finding, or above it, allows it too:
-    ``# dazsqlcheck: allow[fan-out] reason``.
-
     The function really runs, in another process, with Spark's reads and writes replaced.
+
+    Parameters
+    ----------
+    function
+        A function defined at the top of a module, or ``"module:function"``, which does not
+        import the module here.
+    contract
+        The tables, their keys and relationships, from `load_contract()`.
+    tables
+        The table of each DataFrame parameter, by the parameter's name. Another function
+        instead of a table stands for its result.
+    args
+        Values for other parameters.
+    allow
+        Findings to accept: a rule and the reason, ``{"undeclared-join": "reason"}``. For a rule
+        about joins or sums, single ones and their reasons, each named as the report writes it:
+        ``{"undeclared-join": {"a.x = b.y": "reason"}}``. A comment on the line of a finding, or
+        above it, allows it too: ``# dazsqlcheck: allow[fan-out] reason``.
+    key
+        The columns of which the result has to have one row per value. The function may say so
+        itself, by ``-> Annotated[DataFrame, "key:a, b"]``.
+    returns
+        A table of the contract that the result has to match in columns, types and keys. The
+        function may say so itself, by ``-> Annotated[DataFrame, "table:name"]``.
+    writes
+        The table of the contract for a path or name that the function writes to. What it writes
+        to a table of the contract is compared with it in any case.
+    **bindings
+        The same as ``tables``, as keywords: ``check(f, contract, items="order_items")``.
+
+    Returns
+    -------
+    Report
+        What was found. Call `assert_ok()` on it.
     """
     report, _ = trace(
         function,
@@ -200,9 +221,23 @@ def infer(
     name: str | None = None,
     **bindings: str | Callable[..., Any],
 ) -> tuple[Table | None, Report]:
-    """The table that a function returns, as far as it can be told, and what was found.
+    """Tell what table a function returns, as far as that can be told.
 
-    The table is None if the function could not be run to its end. ``name`` is what to call it.
+    Parameters
+    ----------
+    function
+        The function, as in `check()`.
+    contract
+        The tables that it reads.
+    name
+        What to call the result, if not as the function.
+    **bindings
+        The table of each DataFrame parameter, as in `check()`.
+
+    Returns
+    -------
+    tuple of Table and Report
+        The table, or None if the function could not be run to its end, and what was found.
     """
     traced = _locate(function)
     result = _trace(

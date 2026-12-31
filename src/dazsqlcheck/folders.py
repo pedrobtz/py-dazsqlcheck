@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from dazsqlcheck.check import Function, check
+from dazsqlcheck.checks import Function, check
 from dazsqlcheck.contract import Contract
 from dazsqlcheck.discover import Source, comments, files, module_of, scan
 from dazsqlcheck.errors import DazsqlcheckError

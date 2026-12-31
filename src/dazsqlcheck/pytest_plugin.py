@@ -9,13 +9,13 @@ import pytest
 
 def _unread(start: int) -> list[Any]:
     # Loaded by every pytest run in the environment, so it imports nothing for those.
-    module = sys.modules.get("dazsqlcheck.check")
+    module = sys.modules.get("dazsqlcheck.checks")
     made = module.created[start:] if module else []
     return [report for report in made if not report._read]
 
 
 def _count() -> int:
-    module = sys.modules.get("dazsqlcheck.check")
+    module = sys.modules.get("dazsqlcheck.checks")
     return len(module.created) if module else 0
 
 

@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from dazsqlcheck import __version__, baseline
-from dazsqlcheck.check import infer, trace
+from dazsqlcheck.checks import infer, trace
 from dazsqlcheck.contract import Contract, describe, load_contract
 from dazsqlcheck.errors import DazsqlcheckError
 from dazsqlcheck.folders import (

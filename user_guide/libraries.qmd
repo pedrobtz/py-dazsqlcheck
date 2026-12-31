@@ -1,0 +1,25 @@
+---
+title: Tables opened by a library
+---
+
+Many teams open their tables through a library of their own, which CI may not have. Name its
+functions that open tables in `pyproject.toml`, and pass the function to check as text, such as
+`"jobs:build_revenue"`, so that the test does not import it:
+
+```toml
+[tool.dazsqlcheck.readers]
+"acme.lake.read_table" = "{0}"         # its first argument is the table's name
+"acme.lake.latest_orders" = "orders"
+```
+
+The value may also be a table's location, or `"module:function"`: a function of yours that
+gets the call's arguments and returns a name or a location.
+
+Functions that write a table are named the same way. The DataFrame may be any argument:
+
+```toml
+[tool.dazsqlcheck.writers]
+"acme.lake.write_table" = "{1}"        # write_table(df, "orders")
+```
+
+What else a module imports from that library matters only to the functions that use it.

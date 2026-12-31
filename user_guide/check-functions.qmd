@@ -1,0 +1,84 @@
+---
+title: Check your functions
+---
+
+Say in a test which table each DataFrame is. The function stays as it is:
+
+```python
+import dazsqlcheck as dsc
+from jobs import build_revenue
+
+contract = dsc.load_contract("contracts/sales.odcs.yaml")
+
+
+def test_build_revenue():
+    dsc.check(build_revenue, contract, items="order_items").assert_ok()
+```
+
+`orders: DataFrame` needs no mention when the contract has a table `orders`. Other
+parameters get values through `args={...}`. The function may also open tables itself, use
+`spark.sql`, or write its result. It really runs, in a process of its own; only Spark is
+replaced.
+
+```text
+jobs:build_revenue
+  bound   orders <- orders (name)
+  bound   items <- order_items (test)
+  error   many-to-many  jobs.py:14
+          no declared relationship covers orders.customer_id = order_items.order_id, and
+          neither side is known to have one row for each row of the other
+          declared between them: order_items.order_id -> orders.order_id
+```
+
+A join you mean to keep is allowed with a reason, under the name the report gives it. The
+other joins of the function are still checked:
+
+```python
+meant = {"parcels.order_id = orders.order_id": "parcels has no key yet"}
+dsc.check(parcel_report, contract, allow={"undeclared-join": meant}).assert_ok()
+```
+
+A join can follow a declared relationship and still make a sum count twice:
+
+```python
+orders.join(items, "order_id").groupBy("customer_id").agg(F.sum("amount"))
+```
+
+```text
+  error   fan-out  jobs.py:15
+          sum(amount) reads orders.amount, but the join at jobs.py:14 repeats each orders row
+          once per order_items row, so it counts more than once
+```
+
+Add up `order_items` per order first, and it passes. `sum(qty * amount)`, `max(amount)` and
+`countDistinct("order_id")` were never wrong and are not reported. These findings can be
+allowed by name too. [The others](findings.qmd) are listed with examples:
+
+| Rule | |
+| --- | --- |
+| `many-to-many` | Neither side of a join has one row for each row of the other |
+| `fan-out` | A sum, average, count of a column or list may hold a value twice |
+| `repeated-source` | Several source rows of a `MERGE` may match one target row |
+| `join-type` | A text column is compared with one of another type |
+| `row-loss` (warning) | An inner join on a key that may be NULL, or a filter that undoes a left join |
+
+Say what one row of the result stands for, and that is checked as well:
+
+```python
+dsc.check(build_revenue, contract, items="order_items", key="customer_id").assert_ok()
+```
+
+## Joins that need no relationship
+
+Some joins need no relationship, because they cannot repeat a row: of a table with a group,
+the first row of each or the distinct values of the same table, and with a single row such as
+a total. The keys in the contract are followed through each step to prove it.
+
+## Merges, and what cannot be checked
+
+A `MERGE` is checked too. Its condition is a join like any other, so upserting `orders` into
+a table `orders_gold` needs a relationship between their keys.
+
+What cannot be checked is reported, never passed over: RDDs, `UPDATE` and Java calls are
+errors, and code behind `count()` or `collect()` gives a warning, because it ran with a
+made-up value.

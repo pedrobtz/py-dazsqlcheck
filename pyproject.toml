@@ -40,6 +40,7 @@ dazsqlcheck = "dazsqlcheck.pytest_plugin"
 
 [project.urls]
 Homepage = "https://github.com/pedrobtz/py-dazsqlcheck"
+Documentation = "https://pedrobtz.github.io/py-dazsqlcheck/"
 Issues = "https://github.com/pedrobtz/py-dazsqlcheck/issues"
 Changelog = "https://github.com/pedrobtz/py-dazsqlcheck/blob/main/CHANGELOG.md"
 
@@ -48,7 +49,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
-exclude = [".agents", ".github", "CLAUDE.md", "docs", "examples", "tests", "uv.lock", ".python-version"]
+exclude = [".agents", ".github", "CLAUDE.md", "examples", "great-docs.yml", "tests", "user_guide", "uv.lock", ".python-version"]
 
 [dependency-groups]
 dev = [
