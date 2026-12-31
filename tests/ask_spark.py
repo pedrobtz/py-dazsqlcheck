@@ -117,18 +117,26 @@ def _ask(spark, functions, window) -> dict[str, str | None]:
     return answers
 
 
-def main() -> None:
-    from pyspark import __version__
-    from pyspark.sql import SparkSession, Window
+def answers(spark) -> dict[str, tuple[str | None, str | None]]:
+    """The type of each case, with ANSI mode and without."""
+    from pyspark.sql import Window
     from pyspark.sql import functions as F
 
-    spark = SparkSession.builder.master("local[1]").config("spark.ui.enabled", "false")
-    spark = spark.getOrCreate()
-    spark.sparkContext.setLogLevel("OFF")
     both = []
     for ansi in ("true", "false"):
         spark.conf.set("spark.sql.ansi.enabled", ansi)
         both.append(_ask(spark, F, Window))
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    return {case: (answer, both[1][case]) for case, answer in both[0].items()}
+
+
+def main() -> None:
+    from pyspark import __version__
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder.master("local[1]").config("spark.ui.enabled", "false")
+    spark = spark.getOrCreate()
+    spark.sparkContext.setLogLevel("OFF")
     lines = [
         f'"""What Spark {__version__} answers `ask_spark.py`, which writes this file.',
         "",
@@ -137,7 +145,7 @@ def main() -> None:
         "",
         "# fmt: off",
         "SAYS = {",
-        *(f"    {case!r}: {(answer, both[1][case])!r}," for case, answer in both[0].items()),
+        *(f"    {case!r}: {answer!r}," for case, answer in answers(spark).items()),
         "}",
         "",
     ]

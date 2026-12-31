@@ -33,6 +33,7 @@ _TEXT = ("string", "varchar")
 _GENERATORS = ("stack", "inline", "inline_outer", "variant_explode", "variant_explode_outer")
 _REJECT_NULL = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like)
 SUBTOTALS = "dazsqlcheck_subtotals"  # marks a GROUP BY that stands for a rollup or a cube
+_NEW = "dazsqlcheck_new"  # numbers the columns in WHERE that the same SELECT may have named
 PIVOT = "dazsqlcheck_pivot"  # names, on a GROUP BY, the column whose values it also groups by
 _COUNTED = "dazsqlcheck_counted"  # marks an aggregate that was looked at
 _FIXED = ("tinyint", "smallint", "int", "date")  # Spark compares them with any type, value by value
@@ -549,8 +550,9 @@ def _qualify(body: exp.Expression, known: Mapping[str, Relation]) -> exp.Express
     for name, relation in known.items():
         columns = {o.name: _parsed(o.type) for o in relation}
         schema.add_table(exp.to_table(name), columns or None, dialect="spark", normalize=False)
+    new = _new_in_where(body)
     try:
-        return qualify(
+        body = qualify(
             body, dialect="spark", schema=schema, quote_identifiers=False, identify=False
         )
     except SqlglotError as error:
@@ -560,6 +562,25 @@ def _qualify(body: exp.Expression, known: Mapping[str, Relation]) -> exp.Express
         name = found["name"]
         names = [output.name for relation in known.values() for output in relation]
         raise Unresolved(name, names, names.count(name.lower()) > 1) from error
+    # SQLGlot puts the value of `n` in SELECT v AS n ... WHERE n = 1. Spark does not know `n` there.
+    kept = {column.meta.get(_NEW) for column in body.find_all(exp.Column)}
+    if replaced := [name for number, name in enumerate(new) if number not in kept]:
+        names = [output.name for relation in known.values() for output in relation]
+        raise Unresolved(replaced[0], names, False)
+    return body
+
+
+def _new_in_where(body: exp.Expression) -> list[str]:
+    """Mark what WHERE may name of its own SELECT, unless a table has a column of that name."""
+    found = []
+    for query in body.find_all(exp.Select):
+        where = query.args.get("where")
+        given = {column.alias.lower() for column in query.selects if column.alias}
+        for column in where.find_all(exp.Column) if where and given else ():
+            if not column.table and column.name.lower() in given and column.parent_select is query:
+                column.meta[_NEW] = len(found)
+                found.append(column.name.lower())
+    return found
 
 
 def _parsed(kind: str | None) -> exp.DataType:
@@ -680,6 +701,9 @@ def _selected(scope: Scope, known: _Known, watch: Plans | None = None) -> Relati
     single = {
         c.alias_or_name: c.unalias() for c in query.selects if names.count(c.alias_or_name) == 1
     }
+    if group is not None and PIVOT in group.meta:
+        # The other columns are NULL where their value has no rows, a count too.
+        single = {name: value for name, value in single.items() if value in group.expressions}
     behind = {row for output in outputs for row in output.rows}
     facts = keys.select(
         rows.facts,
@@ -690,7 +714,7 @@ def _selected(scope: Scope, known: _Known, watch: Plans | None = None) -> Relati
     facts = keys.where(facts, required=[n for n, value in single.items() if _never_null(value)])
     result = Relation(outputs, facts, {r: why for r, why in rows.repeated.items() if r in behind})
     if distinct := query.args.get("distinct"):
-        plain = len(single) == len(names) and "*" not in names
+        plain = len(set(names)) == len(names) and "*" not in names
         facts = keys.distinct(facts, names) if plain else NOTHING
         result = new_rows(result, NOTHING if distinct.args.get("on") else facts, "distinct row")
     limit = query.args.get("limit")

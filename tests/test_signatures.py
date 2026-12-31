@@ -283,6 +283,38 @@ def per_customer(order_items: DataFrame):
     )
 
 
+@pytest.mark.parametrize(
+    "counted",
+    [
+        "F.count('*')",
+        "F.coalesce(F.sum('amount'), F.lit(0))",
+        "F.count('*').alias('a'), F.count('*').alias('b')",
+    ],
+)
+def test_a_pivot_leaves_null_where_there_are_no_rows(files, capsys, counted):
+    files(
+        f"""
+def f(orders: DataFrame):
+    known = orders.filter("customer_id IS NOT NULL")
+    return known.groupBy("customer_id").pivot("order_id", [1, 2]).agg({counted})
+"""
+    )
+    assert main(["infer", "jobs:f", "-c", "shop.odcs.yaml"]) == 0
+    printed = capsys.readouterr().out
+    assert "required" not in printed.partition("name: customer_id")[2].partition("- name:")[2]
+    assert "primaryKey: true" in printed.partition("name: customer_id")[2].partition("- name:")[0]
+
+
+def test_the_columns_of_a_pivot_are_not_equal(job):
+    source = """
+def f(orders: DataFrame):
+    wide = orders.groupBy("customer_id").pivot("order_id", [1, 2]).agg(F.max("amount"))
+    return wide.dropDuplicates(["1"])
+"""
+    assert job(source, "f", key="1").findings == ()
+    assert rules(job(source, "f", key="2")) == ["output-key"]
+
+
 def test_infer_says_what_it_does_not_know(files, capsys):
     files(
         PLAIN.replace('F.sum("amount")', 'F.expr("sum(amount * 1.5)")').replace(

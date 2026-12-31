@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 - `check()` runs a PySpark function on empty stand-ins for its tables, without Spark or
   Java, and reports unknown and ambiguous columns, unknown tables and joins that follow no
@@ -27,6 +27,9 @@
   under `[tool.dazsqlcheck]`. `list` shows them and their tables without running code, and
   `explain` what one row stands for after each step. There is JSON output and a baseline of
   known findings.
+- `docs/findings.md` lists every finding, with an example and its correction.
+- A name that a `SELECT` gives is not known in its own `WHERE`, as in Spark.
+- The columns of a `pivot` may be NULL, counts too, and are not equal to each other.
 - A comment, `# dazsqlcheck: allow[rule] reason`, allows a finding on its line or the next.
 - An unknown setting under `[tool.dazsqlcheck]` is an error.
 - `dazsqlcheck verify` tests the keys, relationships and required columns of a contract on the

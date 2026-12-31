@@ -1429,6 +1429,38 @@ def test_a_star_or_pivot_that_spark_refuses(job, query, rule):
     assert rules(report) == [rule], str(report)
 
 
+# Spark knows the names that a SELECT gives after WHERE, but not in it.
+
+
+@pytest.mark.parametrize(
+    "query, found",
+    [
+        ("SELECT amount AS paid FROM orders WHERE paid = 1", ["paid"]),
+        ("SELECT amount AS Paid FROM orders WHERE pAID = 1", ["paid"]),
+        ("SELECT o.amount AS paid FROM orders o WHERE o.order_id = 1 AND abs(paid) = 1", ["paid"]),
+        ("SELECT s.x FROM (SELECT amount AS x FROM orders WHERE x = 1) s", ["x"]),
+        ("SELECT count(*) AS n FROM orders WHERE n = 1", ["n"]),
+        (
+            "SELECT amount AS customer_id FROM orders WHERE customer_id = 1 UNION ALL "
+            "SELECT weight AS customer_id FROM parcels WHERE customer_id = 1",
+            ["customer_id"],
+        ),
+        ("SELECT s.x FROM (SELECT amount AS x FROM orders) s WHERE x = 1", []),
+        ("SELECT amount AS customer_id FROM orders WHERE customer_id = 1", []),
+        ("SELECT upper(country) AS country FROM customers WHERE country = 'PT'", []),
+        ("SELECT amount AS paid, paid + 1 AS more FROM orders", []),
+        ("SELECT customer_id AS who, sum(amount) AS s FROM orders GROUP BY who HAVING s > 1", []),
+        ("SELECT amount AS paid FROM orders ORDER BY paid", []),
+    ],
+)
+def test_a_new_name_is_not_known_in_where(job, query, found):
+    report = job(
+        f"def f(spark: SparkSession):\n    return spark.sql({query!r})\n",
+    )
+    assert rules(report) == ["unknown-column"] * len(found), str(report)
+    assert all(name in report.findings[0].message.lower() for name in found), str(report)
+
+
 # Allowing a finding
 
 

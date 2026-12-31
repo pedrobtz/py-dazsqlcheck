@@ -5,7 +5,7 @@
 Checks the queries your PySpark functions build, in CI, without Spark, Java or
 access to the data.
 
-> **Early days.** Nothing is on PyPI, and what you check with may still change.
+> **Early days.** This is a first version: commands, options and settings may still change.
 
 A wrong join in PySpark rarely fails. It returns plausible numbers. dazsqlcheck
 is meant to catch that when the code changes:
@@ -18,8 +18,9 @@ is meant to catch that when the code changes:
 3. **CI checks it against the file**: columns that do not exist, joins you never
    declared, sums that count a row twice, and rows that a join loses.
 
-The [design](.agents/design.md) says how, what was tried so far, and which tools
-do something similar. The [roadmap](.agents/roadmap.md) has the order of work.
+[What is reported](https://github.com/pedrobtz/py-dazsqlcheck/blob/main/docs/findings.md) lists every finding with an example, and what is
+never reported. The [design](https://github.com/pedrobtz/py-dazsqlcheck/blob/main/.agents/design.md) says how it works, and which tools do
+something similar. The [roadmap](https://github.com/pedrobtz/py-dazsqlcheck/blob/main/.agents/roadmap.md) has the order of work.
 
 ## Describe your tables
 
@@ -27,7 +28,7 @@ Give `init` the full paths of your Delta tables. It reads their logs, not their 
 signs in to Azure with the Azure CLI unless `AZURE_` environment variables say otherwise.
 
 ```sh
-pip install "dazsqlcheck[init] @ git+https://github.com/pedrobtz/py-dazsqlcheck"
+pip install "dazsqlcheck[init]"  # in CI, plain dazsqlcheck is enough
 dazsqlcheck init \
   abfss://sales@myaccount.dfs.core.windows.net/gold/customers \
   abfss://sales@myaccount.dfs.core.windows.net/gold/orders \
@@ -138,8 +139,8 @@ orders.join(items, "order_id").groupBy("customer_id").agg(F.sum("amount"))
 ```
 
 Add up `order_items` per order first, and it passes. `sum(qty * amount)`, `max(amount)` and
-`countDistinct("order_id")` were never wrong and are not reported. The other findings of this
-kind, which can be allowed by name too:
+`countDistinct("order_id")` were never wrong and are not reported. These findings can be
+allowed by name too. [The others](https://github.com/pedrobtz/py-dazsqlcheck/blob/main/docs/findings.md) are listed with examples:
 
 | Rule | |
 | --- | --- |
@@ -223,7 +224,8 @@ dazsqlcheck infer jobs:per_customer -c contracts/sales.odcs.yaml --name totals
 What a function writes to a table of the contract is compared with that table without being
 asked. `writes={"/tmp/staging": "orders"}` names the table for another target.
 
-Types follow Spark's rules, checked against Spark 4.3. A type that is not certain, such as that of
+Types follow Spark's rules. CI compares them, the names that are refused and the keys that are
+followed with what Spark 4.3 does. A type that is not certain, such as that of
 `amount * 1.19` in SQL, gives a warning; a `cast` in the code settles it.
 
 ### Joins, readers and writers
