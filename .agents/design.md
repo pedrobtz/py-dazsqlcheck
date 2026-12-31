@@ -461,8 +461,7 @@ Added on 2026-12-30, in Stage 2:
   imports, and §5.1 says that CI may lack one.
 - An unannotated parameter called `spark` receives the session, because no
   annotation is required (§5.3).
-- `returns=` and `writes=` are refused until Stage 5 builds them, so that
-  they are not taken for parameters meanwhile.
+- `returns=` and `writes=` were refused until Stage 5 built them (2026-12-31).
 
 There is no decorator (D24). Checks run in CI and never in the job, so
 production code has no reason to import `dazsqlcheck`. What a
@@ -581,9 +580,26 @@ def test_by_country():
 - **What must match:** every declared column is present, its type is
   equal, and the declared key is proven. An extra column is a warning. A
   type or key that cannot be inferred is "unknown", never a match.
-- **Writing X.** `dazsqlcheck infer jobs.py::per_customer` prints the
+- **Writing X.** `dazsqlcheck infer jobs:per_customer -c FILE` prints the
   inferred schema as ODCS for the user to review and commit.
 - A cycle between functions is an error.
+
+Built in Stage 5 (2026-12-31), with these additions:
+
+- The declaration that counts in a chain is the one in the function's annotation,
+  `"table:name"`. What another test passes as `returns` is not visible here.
+- Without one, the DataFrame itself is passed on, so its columns still belong to
+  their tables and relationships apply. The earlier function's findings are left to its
+  own check, and the report says so. A mistake that stops it is an error here.
+- The earlier function gets its tables by annotation or name only. It cannot name
+  another function, so there is no cycle to look for.
+- A column that the contract says is never NULL, and may be here, is `unknown`: the next
+  function would rely on it. So is a type that is not known. Neither fails the test.
+- A write to a table of the contract is compared with it, under any name or path it has.
+  A narrower type is fine there, as Delta casts it. `INSERT INTO` and `insertInto` go by
+  place. The key has to hold within what is written; whether it holds with
+  the rows already there cannot be told. `MERGE` is not compared.
+- A table with `physicalType: function` cannot be read by name or path.
 
 Measured on 2026-12-29 (sqlframe 4.13.4, sqlglot 30.41.0, duckdb
 2.0.1): two chained functions were traced, the second on the schema of
@@ -601,6 +617,12 @@ So neither library can supply X's types. `dazsqlcheck` needs its own
 table of Spark's result types for casts, arithmetic, aggregates and
 common functions, with real Spark as its oracle; anything outside it is
 "unknown", and a `cast` in the code settles it.
+
+Built as `results.py` (2026-12-31). The oracle is Spark 4.3, asked for over 1,000
+expressions with ANSI mode and without. Where the two differ, as for a float plus an
+integer or text next to a number, the type is unknown. `1.5` is a decimal in SQL and a
+double in Python, so numbers that come from Python are marked. Of the 80 columns that the
+jobs of `examples/retail` return, 78 have Spark's type and two are unknown.
 
 ### 5.3 What a function may look like
 
@@ -978,9 +1000,9 @@ it strict.
   Orphans are possible wherever keys are unenforced, and are a note (not
   built: every join would have one). A left join followed by a filter that rejects NULL on the right side
   has become an inner join, and is a warning.
-- **Join types.** The declared types of two joined base columns must be
-  in one family; `string = bigint` is an error, because Spark would
-  cast and match silently.
+- **Join types.** `string = bigint` between two base columns is an error, because
+  Spark would cast and match silently. Built in Stage 5 (2026-12-31), for text against
+  anything else only: a decimal equals an integer exactly. It can be allowed by join.
 - **Merges** (2026-12-31). If a clause changes matched rows, a target row may
   meet one source row at most, or Delta stops with an error. A lone
   `WHEN MATCHED THEN DELETE` may meet several.
@@ -1043,7 +1065,7 @@ Errors:
 - `unknown-column`, `unknown-table`: a reference resolves to nothing in
   the contract or the plan.
 - `ambiguous-column`: a name matches both sides of a join.
-- `join-type`: joined base columns are of different type families.
+- `join-type`: a base column of text is joined with one of another type.
 - `many-to-many`: neither side of a join is proven unique on its join
   columns. A join has one finding: one that is undeclared as well is reported
   here, and says so (2026-12-31). A reason to allow it has to answer the worse
@@ -1410,7 +1432,8 @@ covered by the Spark-style logs of oracle 5.
   reported as an unknown column. After a subquery they are read, and so are the
   DataFrame's `pivot` and `unpivot`.
 - **Expression types** come from a fixed list (§5.2). A join on an
-  expression outside it is not type-checked.
+  expression is not type-checked.
+- **A sum of a column that is never NULL** is not known to be so itself.
 - **CHECK constraints** and column statistics are not used.
 - **Not covered:** streaming, the RDD API, pandas-on-Spark, Scala, SQL
   files outside Python.
@@ -1470,7 +1493,7 @@ allowed. It says nothing about K1, because its author knew this package.
   and of 27 mistakes 24 are found. With three in the MERGE it is 27 of
   30, and with one in a ranking 28 of 31. Since Stage 4 (2026-12-31) both double
   counts are found, one of them by the key its result should have, and with
-  four more it is 34 of 35.
+  four more it is 34 of 35. With two in what is written it is 36 of 37 (Stage 5).
 - Stage 4 found a mistake that nobody had planted: `vat_report` lost the orders
   of no customer to an inner join. No correct job had a false alarm. Three of the
   allowed joins turned out to be many-to-many, and are allowed as that.

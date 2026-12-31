@@ -29,8 +29,8 @@ One pull request each.
 | Trial | Run on real functions; compare with `querygate-spark`; `init` against `abfss://`. Decide whether to continue | §14, Q1 | Continue; three parts open |
 | 3 | Key propagation, with its reference interpreter and mutants | §7, §12 | Done |
 | 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | Done |
-| 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Next |
-| 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | |
+| 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Done |
+| 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Next |
 | 7 | Command line over folders, suppression, baseline, documentation, 0.1.0 | §9 | |
 
 ## Exit criteria
@@ -69,4 +69,10 @@ One pull request each.
   correct ones that must not. In `examples/retail` the two double counts that
   Stage 3 missed are found, and no correct job needs a new `allow`.
 
-Stages 5 to 7 get theirs when they start.
+- **Stage 5.** For a list of over 1,000 expressions, no type is given that real Spark
+  does not give, with ANSI mode or without, and those not known are listed. Results
+  and writes that differ from the contract are found: a column less, another type, a
+  key that does not hold. A function takes what another declares, or else what it
+  gives. An inferred entry, added to the contract, is matched by its function.
+
+Stages 6 and 7 get theirs when they start.

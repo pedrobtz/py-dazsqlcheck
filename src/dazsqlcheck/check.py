@@ -8,7 +8,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,6 @@ from dazsqlcheck.errors import DazsqlcheckError
 from dazsqlcheck.model import Relationship, Table
 from dazsqlcheck.report import ALLOWABLE, ALLOWABLE_IN_PART, ERROR, Finding, Reasons, Report, allow
 
-# Named in the design for later. Taking them for parameters now would change meaning then.
-_LATER = ("returns", "writes")
 _BOOT = (
     "import json, sys; sys.path[:] = json.load(open(sys.argv[1], encoding='utf-8')); "
     "from dazsqlcheck.worker import main; main(sys.argv[2], sys.argv[3])"
@@ -28,19 +26,32 @@ created: list[Report] = []  # for the pytest plugin
 
 
 @dataclass(frozen=True)
-class Request:
-    """What the tracing process is told."""
+class Function:
+    """Where a function is, so that another process can import it."""
 
     module: str
     name: str
     file: str | None
+
+    def __str__(self) -> str:
+        return f"{self.module}:{self.name}"
+
+
+@dataclass(frozen=True)
+class Request:
+    """What the tracing process is told."""
+
+    function: Function
     tables: tuple[Table, ...]
     relationships: tuple[Relationship, ...]
-    bindings: dict[str, str]
+    bindings: dict[str, str | Function]
     arguments: bytes  # pickled apart: loading them may import modules that import pyspark
     readers: dict[str, str]
     writers: dict[str, str]
-    key: tuple[str, ...]
+    key: tuple[str, ...] = ()
+    returns: str | None = None
+    writes: dict[str, str] = field(default_factory=dict)
+    infer: bool = False
 
 
 @dataclass
@@ -50,6 +61,7 @@ class Result:
     findings: list[Finding] = field(default_factory=list)
     bindings: list[str] = field(default_factory=list)
     proven: list[str] = field(default_factory=list)
+    inferred: Table | None = None  # what it returns, if that was asked for
 
 
 def check(
@@ -57,60 +69,98 @@ def check(
     contract: Contract,
     /,
     *,
-    tables: Mapping[str, str] | None = None,
+    tables: Mapping[str, str | Callable[..., Any]] | None = None,
     args: Mapping[str, Any] | None = None,
     allow: Mapping[str, str | Mapping[str, str]] | None = None,
     key: str | Sequence[str] | None = None,
-    **bindings: str,
+    returns: str | None = None,
+    writes: Mapping[str, str] | None = None,
+    **bindings: str | Callable[..., Any],
 ) -> Report:
     """Run a function on empty stand-ins for its tables, and check the queries it builds.
 
     ``function`` is a function defined at the top of a module, or ``"module:function"``, which
     does not import the module here. Name the table of each DataFrame parameter as a keyword,
-    or in ``tables``. ``args`` gives values to other parameters. ``allow`` maps a rule to the
+    or in ``tables``; or give another function, whose result it takes. ``args`` gives values to other parameters. ``allow`` maps a rule to the
     reason why its findings are accepted. For a rule about joins or sums it may map single ones to
     reasons, each named as the report writes it: ``{"a.x = b.y": "reason"}``. ``key`` names the
-    columns of which the result has to have one row per value. The function may say so too, by
-    ``-> Annotated[DataFrame, "key:a, b"]``.
+    columns of which the result has to have one row per value, and ``returns`` a table of the
+    contract that the result has to match in columns, types and keys. The function may say so too,
+    by ``-> Annotated[DataFrame, "key:a, b"]`` or ``"table:name"``. What is written to a table of the
+    contract is compared with it; ``writes`` names the table for any other path or name.
 
     The function really runs, in another process, with Spark's reads and writes replaced.
     """
-    for name in _LATER:
-        if name in bindings:
-            raise TypeError(
-                f"{name}= is not supported yet. For a parameter of that name use tables={{...}}"
-            )
     reasons = _reasons(allow or {})
-    module, name, file = _locate(function)
-    named = {**(tables or {}), **bindings}
-    for parameter, table in named.items():
-        if not isinstance(table, str):
-            raise TypeError(f"{parameter}: give the name of a table, not {table!r}")
+    traced = _locate(function)
+    for argument, value in {"returns": returns, **(writes or {})}.items():
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"{argument}: give the name of a table, not {value!r}")
     try:
         arguments = pickle.dumps(dict(args or {}))
     except Exception as error:
         raise TypeError(f"args has to be sent to another process: {error}") from error
     result = _trace(
         Request(
-            module,
-            name,
-            file,
+            traced,
             tuple(contract.tables.values()),
             contract.relationships,
-            named,
+            _bindings({**(tables or {}), **bindings}),
             arguments,
             *_entry_points(),
             _key(key),
+            returns,
+            dict(writes or {}),
         )
     )
     report = Report(
-        f"{module}:{name}",
+        str(traced),
         tuple(_allow(result.findings, reasons)),
         tuple(result.bindings),
         tuple(result.proven),
     )
     created.append(report)
     return report
+
+
+def infer(
+    function: Callable[..., Any] | str,
+    contract: Contract,
+    /,
+    name: str | None = None,
+    **bindings: str | Callable[..., Any],
+) -> tuple[Table | None, Report]:
+    """The table that a function returns, as far as it can be told, and what was found.
+
+    The table is None if the function could not be run to its end. ``name`` is what to call it.
+    """
+    traced = _locate(function)
+    result = _trace(
+        Request(
+            traced,
+            tuple(contract.tables.values()),
+            contract.relationships,
+            _bindings(bindings),
+            pickle.dumps({}),
+            *_entry_points(),
+            infer=True,
+        )
+    )
+    table = result.inferred and replace(result.inferred, name=name or traced.name)
+    found = tuple(result.findings), tuple(result.bindings), tuple(result.proven)
+    return table, Report(str(traced), *found)
+
+
+def _bindings(given: Mapping[str, Any]) -> dict[str, str | Function]:
+    result: dict[str, str | Function] = {}
+    for parameter, table in given.items():
+        if isinstance(table, str) and ":" not in table:
+            result[parameter] = table
+        elif isinstance(table, str) or callable(table):
+            result[parameter] = _locate(table)
+        else:
+            raise TypeError(f"{parameter}: give the name of a table or a function, not {table!r}")
+    return result
 
 
 def _is_list(given: object) -> bool:
@@ -143,12 +193,12 @@ def _reasons(given: Mapping[str, str | Mapping[str, str]]) -> Reasons:
     return result
 
 
-def _locate(function: Callable[..., Any] | str) -> tuple[str, str, str | None]:
+def _locate(function: Callable[..., Any] | str) -> Function:
     if isinstance(function, str):
         module, colon, name = function.partition(":")
         if not (module and colon and name):
             raise ValueError(f"{function!r}: write a function as module:function")
-        return module, name, None
+        return Function(module, name, None)
     if not inspect.isfunction(function):
         raise TypeError(f"{function!r} is not a Python function")
     module, name = function.__module__, function.__qualname__
@@ -159,7 +209,7 @@ def _locate(function: Callable[..., Any] | str) -> tuple[str, str, str | None]:
         if file is None:
             raise ValueError(f"{name} was typed in: put it in a module")
         module = Path(file).stem
-    return module, name, file
+    return Function(module, name, file)
 
 
 def _entry_points() -> tuple[dict[str, str], dict[str, str]]:

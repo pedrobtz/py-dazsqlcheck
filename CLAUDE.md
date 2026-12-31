@@ -45,6 +45,9 @@ belongs in `py-actions`, not here.
   `keys.py`: the rules for that, which know nothing of SQL.
   `tests/test_keys.py` tests the rules and `tests/test_facts.py` the reading, on rows;
   `tests/test_counts.py` has the cases. `tests/shop.py` is the contract they share.
+- `results.py`: the type Spark gives an expression. `tests/ask_spark.py` asks real Spark and writes
+  `tests/spark_says.py`; run it by hand when a case is added. `outputs.py`: compares a result or a
+  write with a table of the contract.
 - `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
 - `examples/retail`: a realistic project. `tests/test_retail.py` plants mistakes in it.
 

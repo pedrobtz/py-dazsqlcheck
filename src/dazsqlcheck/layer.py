@@ -12,7 +12,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn
@@ -25,6 +25,7 @@ from sqlglot.tokens import Tokenizer
 
 from dazsqlcheck import keys
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
+from dazsqlcheck.outputs import differences
 from dazsqlcheck.plan import (
     PIVOT,
     SUBTOTALS,
@@ -41,6 +42,7 @@ from dazsqlcheck.plan import (
     struct_fields,
 )
 from dazsqlcheck.report import ERROR, WARNING, Finding
+from dazsqlcheck.results import PYTHON_FLOAT
 from dazsqlcheck.types import normalise
 
 sqlframe.activate("standalone")
@@ -139,6 +141,8 @@ class Recorder:
         self.merged: Join | None = None
         self.views: dict[str, str] = {}  # temporary views and tables written, by name
         self.stored: dict[str, str] = {}  # name inside the plan, by name in the contract
+        self.targets: dict[str, str] = {}  # the tables that writes are meant for, by target
+        self.written: set[str] = set()  # those of the targets that were met
         self.waiting: list[Merge] = []  # merges that are not executed yet
         self.busy = False
         self._place: Place = (None, None)
@@ -250,6 +254,7 @@ class Recorder:
         about = self._name(join)
         self.placed[join.number] = self._place, about
         found = declared(join, self.relationships)
+        self._compare_types(join, about)
         # A merge pairs rows and gives none, so it is looked at by itself.
         many = not (join.left_once or join.right_once or join.kind in ("semi", "anti"))
         many = many and not self.merging
@@ -272,6 +277,19 @@ class Recorder:
             follows = f"the join follows {found}, but {why}"
             message = follows if found else self._undeclared(join, f", and {why}")
             self.add("many-to-many", ERROR, message, about)
+
+    def _compare_types(self, join: Join, about: str) -> None:
+        """Spark compares text with anything by a cast: '01' equals 1, and 'x' is lost or fails."""
+        for e in join.equalities:
+            texts = [kind in ("string", "varchar", "char") for kind in e.types]
+            if e.left and e.right and None not in e.types and texts[0] != texts[1]:
+                self.add(
+                    "join-type",
+                    ERROR,
+                    f"{e.left} is {e.types[0]} and {e.right} is {e.types[1]}. Cast one of them, "
+                    "to say which way they are compared",
+                    about,
+                )
 
     def _name(self, join: Join) -> str:
         """What `allow` calls a join."""
@@ -347,13 +365,13 @@ class Recorder:
         plain = name.replace("`", "").lower()
         if plain in self.views:
             return self.views[plain]
-        table = find_table(self.tables, name)
+        table = find_table((t for t in self.tables if t.stored), name)
         return self.stored[table.name] if table else None
 
     def table(self, name: str) -> str:
         if found := self.find(name):
             return found
-        names = [n for t in self.tables for n in (t.name, *t.aliases)]
+        names = [n for t in self.tables if t.stored for n in (t.name, *t.aliases)]
         self.fail("unknown-table", f"no table {name} in the contract{did_you_mean(name, names)}")
 
     def location(self, path: Any) -> str:
@@ -410,6 +428,7 @@ def install(recorder: Recorder) -> Session:
     _fix_star()
     _fix_shared_columns()
     _fix_numbers()
+    _mark_floats()
     _dataframe(recorder)
     _grouped(recorder)
     _session(recorder, session)
@@ -419,6 +438,20 @@ def install(recorder: Recorder) -> Session:
         columns = {_quoted(o.name): _type_text(o.type) for o in relation}
         session.catalog._schema.add_table(name, columns, dialect="spark")
     return session
+
+
+def _mark_floats() -> None:
+    """Remember which numbers were a float in Python: the same number in SQL is a decimal."""
+    literal = Column._lit.__func__
+
+    def lit(cls: Any, value: Any) -> Column:
+        column = literal(cls, value)
+        if isinstance(value, float):
+            for number in column.expression.find_all(exp.Literal):
+                number.meta[PYTHON_FLOAT] = True
+        return column
+
+    Column._lit = classmethod(lit)
 
 
 def _identifier(name: str) -> exp.Identifier:
@@ -1216,16 +1249,60 @@ class Writer(Strict):
     def saveAsTable(self, name: str, *_: Any, partitionBy: Any = None, **__: Any) -> None:
         self.save(name, partitionBy=partitionBy)
 
-    insertInto = saveAsTable
+    def insertInto(self, tableName: str, *_: Any) -> None:
+        write(self._recorder, self._frame, tableName, by_place=True)
 
     def _write(self, target: Any) -> None:
         write(self._recorder, self._frame, target)
 
 
-def write(recorder: Recorder, frame: Any, target: Any) -> None:
+def write(
+    recorder: Recorder,
+    frame: Any,
+    target: Any,
+    *,
+    by_place: bool = False,
+    into: list[str] | None = None,
+) -> None:
+    """Record a write, and compare it with the table that it is meant for.
+
+    ``by_place`` is for an INSERT, which does not look at the names of the columns. ``into``
+    are the columns that it lists.
+    """
     recorder.outputs += 1
     if target is not None:
+        _compare_write(recorder, frame, str(target), by_place, into)
         frame.createOrReplaceTempView(str(target))  # so that it can be read back
+
+
+def _compare_write(
+    recorder: Recorder, frame: Any, target: str, by_place: bool, into: list[str] | None
+) -> None:
+    meant = recorder.targets.get(target)
+    if meant:
+        recorder.written.add(target)
+        table = find_table(recorder.tables, meant)
+    else:
+        stored = [table for table in recorder.tables if table.stored]
+        table = find_table(stored, target) or find_location(stored, target)
+    if table is None:
+        return
+    relation = recorder.read(frame.expression, record=False)
+    if by_place:
+        names = into or [column.name for column in table.columns]
+        if len(names) != len(relation):
+            recorder.fail(
+                "output-schema",
+                f"{len(relation)} columns are written to {target}, which takes {len(names)} here",
+            )
+        old = {name.lower(): output.name for name, output in zip(names, relation, strict=True)}
+        relation = Relation(
+            (replace(o, name=n.lower()) for n, o in zip(names, relation, strict=True)),
+            keys.select(relation.facts, old),
+        )
+    what = f"what is written to {target}"
+    for rule, severity, message in differences(relation, table, what, stored=True):
+        recorder.add(rule, severity, message)
 
 
 class WriterV2(Strict):
@@ -1611,8 +1688,14 @@ def _run_sql(recorder: Recorder, original: Any, session: Any, query: Any) -> Any
     name = ".".join(part.name for part in into.parts)
     if isinstance(target, exp.Create) and target.kind == "VIEW":
         frame.createOrReplaceTempView(name)
-    else:
+    elif isinstance(target, exp.Create) or target.args.get("by_name"):
         write(recorder, frame, name)
+    elif target.this.find(exp.Partition):
+        recorder.outputs += 1
+        recorder.add("unknown", WARNING, f"INSERT INTO {name} PARTITION is not compared with it")
+    else:
+        listed = target.this.expressions if isinstance(target.this, exp.Schema) else []
+        write(recorder, frame, name, by_place=True, into=[column.name for column in listed])
     return session.createDataFrame([], "result string")
 
 

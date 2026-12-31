@@ -115,6 +115,7 @@ kind, which can be allowed by name too:
 | `many-to-many` | Neither side of a join has one row for each row of the other |
 | `fan-out` | A sum, average, count of a column or list may hold a value twice |
 | `repeated-source` | Several source rows of a `MERGE` may match one target row |
+| `join-type` | A text column is compared with one of another type |
 | `row-loss` (warning) | An inner join on a key that may be NULL, or a filter that undoes a left join |
 
 Say what one row of the result stands for, and that is checked as well:
@@ -122,6 +123,38 @@ Say what one row of the result stands for, and that is checked as well:
 ```python
 dsc.check(build_revenue, contract, items="order_items", key="customer_id").assert_ok()
 ```
+
+### Results and writes
+
+`returns` compares the result with a table of the contract: its columns, their types and its
+key. The function may say so itself, by `-> Annotated[DataFrame, "table:totals"]`.
+
+```python
+def test_per_customer():
+    dsc.check(per_customer, contract, returns="totals").assert_ok()
+
+
+def test_by_country():
+    dsc.check(by_country, contract, totals=per_customer).assert_ok()
+```
+
+The second function takes the result of the first. If the first declares its result in its
+annotation, that is what the second gets, so each mistake is reported where it is made.
+
+A result that no store holds is a table with `physicalType: function`. This prints one to read,
+correct and add to the contract:
+
+```sh
+dazsqlcheck infer jobs:per_customer -c contracts/sales.odcs.yaml --name totals
+```
+
+What a function writes to a table of the contract is compared with that table without being
+asked. `writes={"/tmp/staging": "orders"}` names the table for another target.
+
+Types follow Spark's rules, checked against Spark 4.3. A type that is not certain, such as that of
+`amount * 1.19` in SQL, gives a warning; a `cast` in the code settles it.
+
+### Joins, readers and writers
 
 Some joins need no relationship, because they cannot repeat a row: of a table with a group,
 the first row of each or the distinct values of the same table, and with a single row such as
