@@ -9,6 +9,7 @@ from types import ModuleType
 from typing import Any, NoReturn
 
 from dazsqlcheck.layer import DataFrame, Recorder, open_table, write
+from dazsqlcheck.model import split_path
 
 _FUNCTION = re.compile(r"[\w.]+:[\w.]+")  # and not a URL
 
@@ -92,7 +93,7 @@ def install(
     libraries: dict[str, list[tuple[list[str], str, type[_Entry]]]] = {}
     for kind, entries in ((_Reader, readers), (_Writer, writers)):
         for path, template in entries.items():
-            module, names = _split(path)
+            module, names = split_path(path)
             libraries.setdefault(module, []).append((names, template, kind))
     # The real library is looked at for argument names before any of it is replaced.
     made = {
@@ -116,14 +117,6 @@ def install(
         for names, entry in functions:
             _place(library, names, entry)
         _put(module, library, recorder)
-
-
-def _split(path: str) -> tuple[str, list[str]]:
-    """Split ``acme.lake.Client.read``: a class starts with a capital, a module does not."""
-    parts = path.split(".")
-    at = next((i for i, part in enumerate(parts) if part[:1].isupper()), len(parts) - 1)
-    at = min(max(at, 1), len(parts) - 1)
-    return ".".join(parts[:at]), parts[at:]
 
 
 def _needs_names(template: str) -> bool:

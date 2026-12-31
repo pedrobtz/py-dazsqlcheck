@@ -118,6 +118,7 @@ def check(
         tuple(_allow(result.findings, reasons)),
         tuple(result.bindings),
         tuple(result.proven),
+        contract.verified,
     )
     created.append(report)
     return report
@@ -148,7 +149,7 @@ def infer(
     )
     table = result.inferred and replace(result.inferred, name=name or traced.name)
     found = tuple(result.findings), tuple(result.bindings), tuple(result.proven)
-    return table, Report(str(traced), *found)
+    return table, Report(str(traced), *found, contract.verified)
 
 
 def _bindings(given: Mapping[str, Any]) -> dict[str, str | Function]:

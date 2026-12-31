@@ -10,4 +10,4 @@ class ContractError(DazsqlcheckError, ValueError):
 
 
 class StoreError(DazsqlcheckError, RuntimeError):
-    """The schema of a stored table could not be read."""
+    """A stored table could not be read."""

@@ -56,6 +56,37 @@ A relationship to a column that does not exist, has another type or is no key ra
 error. Run `init` again when a table changes: it updates the columns and keeps the rest.
 The file holds storage account names and table structures, so mind where you publish it.
 
+If your tables are opened by a function of your own library and have no path you know, give
+that function and the names it takes. It runs in your Spark session and reads no rows:
+
+```sh
+dazsqlcheck init orders customers=gold.customers-v2 \
+  --reader acme.lake.read_table -o contracts/sales.odcs.yaml
+```
+
+### Test keys on the data
+
+The checks believe the contract. These commands compare it with the store, and need access:
+
+```sh
+dazsqlcheck init PATH... --test-keys -o contracts/sales.odcs.yaml  # test likely keys, then ask
+dazsqlcheck verify -c contracts/sales.odcs.yaml                    # test what is declared
+dazsqlcheck init --diff -o contracts/sales.odcs.yaml               # compare columns only
+```
+
+```text
+holds        customers: key customer_id (1,204 rows read)
+fails        orders: key order_id (98,310 rows read)
+             12 values in 25 rows, such as 7041
+holds        orders.customer_id -> customers.customer_id (98,310 rows read)
+```
+
+`verify` exits with 1 if a key repeats or is NULL, a relationship points at no row
+(`--allow-orphans` accepts some), or a column that the contract calls `required` holds NULL. If
+all holds, it records the date in the contract, and reports show it. `--sample` reads less:
+it can refute a key and never confirms one. `init --diff` exits with 1 on a difference. Both
+suit a scheduled job.
+
 ## Check a function
 
 Say in a test which table each DataFrame is. The function stays as it is:

@@ -23,6 +23,13 @@
 - A parameter can take the result of another function: `check(by_country, totals=per_customer)`.
   If that function declares its result, the declaration counts, and not what it does today.
 - `dazsqlcheck infer` and `infer()` print what a function returns as an entry for the contract.
+- `dazsqlcheck verify` tests the keys, relationships and required columns of a contract on the
+  stored rows, and records the date if all hold. Reports say when that was, and whether the
+  contract has changed since.
+- `dazsqlcheck init --test-keys` tests likely keys and relationships on the rows and asks which
+  to declare. `init --diff` only compares columns, and exits with 1 on a difference. `init
+  --reader` takes the columns from a function of your own library, in a Spark session. Without
+  tables, `init` takes those of the contract.
 - Types of expressions follow Spark's rules, decimals included, and are not guessed.
 - A join of a text column with one of another type is an error.
 - A field of a list of structs has the type of a list.
