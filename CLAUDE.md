@@ -5,6 +5,15 @@ relationships declared in an ODCS file, without Spark, a JVM or access to the
 data. Repository `py-dazsqlcheck`; distribution, import and command name
 `dazsqlcheck`.
 
+## Shared conventions
+
+<!-- r-skills: shared-rules -->
+
+The shared rules come from the [r-skills](https://github.com/pedrobtz/r-skills)
+plugin's `rules/`, loaded at session start because of the marker above: the
+common part and the Python part. Never copy them here. Where this file and a
+shared rule disagree, this file wins. Cloud sessions run without them.
+
 ## Where things are decided
 
 - `.agents/design.md` is the single source of truth for what the package is and
@@ -93,4 +102,4 @@ request's checks are green. Merge with a merge commit, and only when told to.
 Set the version without its `.dev0`, rename `## Unreleased` in `CHANGELOG.md` to
 `## <version> (YYYY-MM-DD)`, and merge. `release.yml` run by
 hand uploads to TestPyPI; a pushed tag `v<version>` publishes to PyPI, once the user
-approves the run. Then set the next `.dev0` version and add `## Unreleased`. Only when told to.
+approves the run, and then makes the GitHub release from that section. Then set the next `.dev0` version and add `## Unreleased`. Only when told to.

@@ -2,7 +2,8 @@ name: Release
 
 # Publishes with PyPI trusted publishing, so without tokens:
 #   - by hand ("Run workflow"): build, and upload to TestPyPI;
-#   - a pushed tag v*: build, check that the tag is the version, upload to PyPI.
+#   - a pushed tag v*: build, check that the tag is the version, upload to PyPI, and
+#     make the GitHub release from the version's section of CHANGELOG.md.
 # Each index needs a trusted publisher for this repository, this file (release.yml) and the
 # environment named below (testpypi or pypi).
 
@@ -34,6 +35,29 @@ jobs:
           version=$(uv version --short --frozen)
           test "v$version" = "$GITHUB_REF_NAME" || {
             echo "::error::the tag is $GITHUB_REF_NAME and the version $version"; exit 1; }
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version=$(uv version --short --frozen)
+          case "$version" in *.dev*) heading=Unreleased ;; *) heading=$version ;; esac
+          awk -v v="$heading" '
+            /^## / { if (found) exit; if ($2 == v) { found = 1; next } }
+            found
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > release-notes.md || {
+            echo "::error::CHANGELOG.md has no section '## $heading'"; exit 1; }
+          if [ "$heading" != Unreleased ] && ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::the section '## $heading' of CHANGELOG.md is empty"; exit 1
+          fi
+          {
+            printf '\n---\n\n'
+            echo "Install: \`pip install dazsqlcheck==$version\`. [PyPI](https://pypi.org/project/dazsqlcheck/$version/) · [Documentation](https://pedrobtz.github.io/py-dazsqlcheck/)"
+          } >> release-notes.md
+          cat release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
       - run: uv build --clear
       - run: uvx twine==7.0.0 check --strict dist/*
       - name: The wheel checks a function without PySpark
@@ -84,3 +108,32 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # Only once PyPI has the version. A second run updates the release.
+  github-release:
+    needs: pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          title="dazsqlcheck ${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file release-notes.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$title" --notes-file release-notes.md
+          fi
