@@ -1,6 +1,6 @@
 # dazsqlcheck
 
-[![CI](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/ci.yml)
+[![CI](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/full.yml/badge.svg?branch=main)](https://github.com/pedrobtz/py-dazsqlcheck/actions/workflows/full.yml)
 [![PyPI](https://img.shields.io/pypi/v/dazsqlcheck)](https://pypi.org/project/dazsqlcheck/)
 [![Python](https://img.shields.io/pypi/pyversions/dazsqlcheck)](https://pypi.org/project/dazsqlcheck/)
 

@@ -90,5 +90,7 @@ request's checks are green. Merge with a merge commit, and only when told to.
 
 ## Release
 
-Set the version, rename `## Unreleased` in `CHANGELOG.md` to it, and merge. `release.yml` run by
-hand uploads to TestPyPI; a pushed tag `v<version>` publishes to PyPI. Only when told to.
+Set the version without its `.dev0`, rename `## Unreleased` in `CHANGELOG.md` to
+`## <version> (YYYY-MM-DD)`, and merge. `release.yml` run by
+hand uploads to TestPyPI; a pushed tag `v<version>` publishes to PyPI, once the user
+approves the run. Then set the next `.dev0` version and add `## Unreleased`. Only when told to.

@@ -46,7 +46,9 @@ def test_the_first_example_is_reported_and_the_second_is_not(job, rule):
 def test_the_change_log_has_the_version():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     changes = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert f"\n## {project['version']}\n" in changes
+    version = project["version"]
+    heading = "Unreleased\n" if ".dev" in version else f"{version} ("
+    assert re.search(r"^## (.*\n)", changes, re.MULTILINE)[1].startswith(heading)
 
 
 def test_get_started_happens_as_it_says(tmp_path, monkeypatch):
