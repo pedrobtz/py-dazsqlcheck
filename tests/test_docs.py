@@ -1,6 +1,8 @@
 """What the documentation says is so: its examples are run, and its rules are those of the code."""
 
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -56,9 +58,15 @@ def test_get_started_happens_as_it_says(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     (tmp_path / "contract.yaml").write_text(contract, encoding="utf-8")
-    assert 'dsc.check(spent, contract, key="customer_id")' in test
+    (tmp_path / "test_jobs.py").write_text(test, encoding="utf-8")
+    # The page installs no PySpark, so its test may not need any.
+    (tmp_path / "conftest.py").write_text("import sys\n\nsys.modules['pyspark'] = None\n")
+    pytest_ = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     for source, expected in ((wrong, said), (right, None)):
         (tmp_path / "jobs.py").write_text(source, encoding="utf-8")
+        done = subprocess.run(pytest_, capture_output=True, text=True, encoding="utf-8")
+        assert done.returncode == (1 if expected else 0), done.stdout
+        assert ("fan-out  jobs.py:9" in done.stdout) == bool(expected), done.stdout
         loaded = dsc.load_contract("contract.yaml")
         report = dsc.check("jobs:spent", loaded, key="customer_id")
         if expected:

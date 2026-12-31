@@ -15,6 +15,9 @@ def test_build_revenue():
     dsc.check(build_revenue, contract, items="order_items").assert_ok()
 ```
 
+Where PySpark is not installed, name the function in text, `"jobs:build_revenue"`, and leave out
+its import.
+
 `orders: DataFrame` needs no mention when the contract has a table `orders`. Other
 parameters get values through `args={...}`. The function may also open tables itself, use
 `spark.sql`, or write its result. It really runs, in a process of its own; only Spark is
