@@ -857,29 +857,35 @@ For every relation in the plan:
   two rows that agree on it with every value non-NULL; this is SQL's
   UNIQUE. A lax key whose columns are all NOT NULL is strict.
 - **NOT NULL columns**, **constant columns** and **equal columns**.
-- **Per table instance below it, two flags.** *Repeated*: one of its
-  rows may appear in several rows here. *Dropped*: one of its rows may
-  be absent. Every scan is an instance; so is the result of an
-  aggregate or DISTINCT. A table with no declared key still has flags,
-  so its sums are protected.
+- **Which rows each value comes from.** Every table, group, DISTINCT, union
+  and exploded list gives each of its rows a hidden name, which is a column
+  with a key of its own, and each column knows the names behind it. The keys
+  then say whether a row is still there once. A table with no declared key has
+  names too, so its sums are protected. (2026-12-31: instead of a *repeated*
+  and a *dropped* flag per instance, which would have called
+  `sum(line.qty * product.price)` wrong, as `products` rows do repeat. It
+  needs no rules beyond those for keys. *Dropped* is not tracked.)
 
-The split into strict and lax is Paulley's; the two flags are
+The split into strict and lax is Paulley's; the hidden names do the work of
 CockroachDB's join multiplicity (§2.4).
 
 ### 7.2 Rules
 
 A rule that cannot be applied yields no key and "unknown", never a
-guess.
+guess. Where a rule below speaks of instances and flags, read the hidden
+names of §7.1.
 
-Built in Stage 3 (2026-12-30), with these differences. The two flags per
-instance wait for Stage 4, which is the first to read them. `row_number()`
+Built in Stage 3 (2026-12-30), with these differences. `row_number()`
 gives a strict key, the partition and the number, so a filter on `= 1` needs no
 rule of its own. In a left join to a unique left side the right keys do
 survive, lax: rows without a partner are NULL there. `intersectAll` and
 `exceptAll` keep the first input's keys, being some of its rows. `UNION`
 without `ALL` has all its columns as a key. An equality counts if both columns
 have one type, are both integers, or are one column of the contract; so does
-one with a constant of the column's type.
+one with a constant of the column's type. Since Stage 4 (2026-12-31) a column
+of type `int`, `smallint`, `tinyint` or `date` that a join compares with
+something computed counts for its own side's keys, as Spark compares it value
+by value. A union keeps, for each column, whether its rows are there once.
 
 - **Scan.** Declared keys; NOT NULL from `required`. A new instance
   with neither flag.
@@ -947,8 +953,13 @@ it strict.
 - **Join multiplicity.** Each join is one-to-one, many-to-one,
   one-to-many or many-to-many, by which sides are unique on their join
   columns. Many-to-many is a finding.
-- **Fan-out.** An aggregate that is sensitive to duplicates must not
-  read a column of an instance that is repeated at that point.
+- **Fan-out.** For an aggregate that is sensitive to duplicates, no two of
+  the rows it adds up may have their value from the same rows. Rows that
+  are added up have one value in each grouping or partition column. So
+  `sum(qty * price)` over lines and products passes, and `sum(price)`
+  does not. (2026-12-31: before, no row read might be repeated.) A total
+  over a window comes from its partition's values, so adding it up again
+  counts it once per row.
   Sensitive: `sum`, `count(col)`, `avg`, variances, `collect_list`, and
   any aggregate not known to be safe. Safe: `min`, `max`, `first`,
   `last`, `collect_set`, bitwise aggregates and every DISTINCT
@@ -964,12 +975,15 @@ it strict.
   relationship, the child's columns are NOT NULL, the parent instance
   is not dropped, and the foreign key holds in the data. A nullable
   column makes the loss certain for NULL rows, and is a warning.
-  Orphans are possible wherever keys are unenforced, and are a note. A
-  left join followed by a filter that rejects NULL on the right side
+  Orphans are possible wherever keys are unenforced, and are a note (not
+  built: every join would have one). A left join followed by a filter that rejects NULL on the right side
   has become an inner join, and is a warning.
 - **Join types.** The declared types of two joined base columns must be
   in one family; `string = bigint` is an error, because Spark would
   cast and match silently.
+- **Merges** (2026-12-31). If a clause changes matched rows, a target row may
+  meet one source row at most, or Delta stops with an error. A lone
+  `WHEN MATCHED THEN DELETE` may meet several.
 - **Output.** A declared output key must be derived; a declared output
   table must match in columns and types.
 
@@ -1031,10 +1045,16 @@ Errors:
 - `ambiguous-column`: a name matches both sides of a join.
 - `join-type`: joined base columns are of different type families.
 - `many-to-many`: neither side of a join is proven unique on its join
-  columns.
-- `fan-out`: a duplicate-sensitive aggregate reads a repeated instance.
+  columns. A join has one finding: one that is undeclared as well is reported
+  here, and says so (2026-12-31). A reason to allow it has to answer the worse
+  problem, and a join allowed as undeclared fails again if it starts to repeat
+  rows of both sides.
+- `fan-out`: a duplicate-sensitive aggregate may count a value twice.
+- `repeated-source`: several source rows of a `MERGE` may match one target row.
 - `output-key`, `output-schema`: a declared output key is not proven,
-  or declared columns differ.
+  or declared columns differ. The key is declared by `check(key=...)` or on
+  the function, as `-> Annotated[DataFrame, "key:a, b"]` (2026-12-31). No two
+  rows may agree on it, counting NULL as a value.
 - `undeclared-join`: a join's equalities follow no declared relationship, or
   only part of a composite one. A warning until 2026-12-30: Stage 2 has to fail
   on it, and nothing unproven may pass (D13). Since 2026-12-30 a join is also
@@ -1176,8 +1196,10 @@ A finding is allowed by rule name with a reason: in `check()`, in the
 configuration, or on the line, as
 `# dazsqlcheck: allow[many-to-many] one row per pair is intended`.
 A reason is required. `check(allow=...)` was built in Stage 2, for
-`undeclared-join`, `action` and `unknown` only (2026-12-30): the other rules
-stop the trace, so allowing one would pass code that was never seen. A
+`undeclared-join`, `action` and `unknown` only (2026-12-30): the other rules of
+that stage stop the trace, so allowing one would pass code that was never seen.
+Stage 4 added `many-to-many`, `fan-out`, `row-loss` and `repeated-source`, each by
+join or by sum too: `{"fan-out": {"sum(amount)": "reason"}}`. A
 reason for the rule covers all its findings in the function. An undeclared
 join may be named instead, by the columns the report prints:
 `{"undeclared-join": {"a.x = b.y": "reason"}}`. All of its equalities have to
@@ -1335,6 +1357,9 @@ The portfolio's standard asks for oracles, not coverage. Six:
    DataFrame and SQL jobs are traced, and what is claimed has to hold for the
    rows that SQLite, which comes with Python, gives for the same SQL. It says
    nothing about whether SQLFrame's SQL means what Spark does: that is oracle 4.
+   Since 2026-12-31 the same SQL runs with a column added for each row that a
+   value is said to come from: the value has to depend on those rows alone, and
+   be there once where that is claimed.
 
 A corpus of seeded faults, each a known pattern (fan trap, chasm trap,
 join on half a composite key, `<=>` on a nullable key), pins the
@@ -1376,7 +1401,14 @@ covered by the Spark-style logs of oracle 5.
   is reported; the user suppresses it.
 - **`count(*)`** after a one-to-many join counts child rows. It is not
   flagged, because that is often intended.
-- **Sums over a `union`** are not checked in v0.1.
+- **Sums over a `union`** are checked for rows that a side repeats, not for
+  rows that both sides have. `unpivot` is such a union.
+- **A value shared out by hand**, as `amount / count(*) over (partition by
+  order_id)`, is summed rightly and reported as counted twice.
+- **Mixed sums**, as `sum(qty + shipping)`, pass if one part is there once.
+- **`PIVOT` and `UNPIVOT` in SQL, right after the name of a table or `WITH` step**, are
+  reported as an unknown column. After a subquery they are read, and so are the
+  DataFrame's `pivot` and `unpivot`.
 - **Expression types** come from a fixed list (§5.2). A join on an
   expression outside it is not type-checked.
 - **CHECK constraints** and column statistics are not used.
@@ -1435,8 +1467,13 @@ allowed. It says nothing about K1, because its author knew this package.
 - Of 26 planted mistakes 19 are found. Two are rows counted twice (Stage 4),
   one follows another declared relationship, and four are hidden because
   `allow` covered every join of a function. Joins are now allowed one by one,
-  and of 27 mistakes 24 are found. With three in the MERGE it is 27 of 30, and
-  with one in a ranking 28 of 31.
+  and of 27 mistakes 24 are found. With three in the MERGE it is 27 of
+  30, and with one in a ranking 28 of 31. Since Stage 4 (2026-12-31) both double
+  counts are found, one of them by the key its result should have, and with
+  four more it is 34 of 35.
+- Stage 4 found a mistake that nobody had planted: `vat_report` lost the orders
+  of no customer to an inner join. No correct job had a false alarm. Three of the
+  allowed joins turned out to be many-to-many, and are allowed as that.
 - If CI lacks the library that opens tables, a module that also imported its
   write function could not be checked: 5 of 19 runs had no finding. With
   writers declared (§5.1) it is 9, against 10 with the library.
@@ -1496,8 +1533,8 @@ adds or changes it; the maintainer may overturn any.
   running under pytest (§6.5).
 - **D21 (C).** Tracing runs in a fresh subprocess, activated before
   user code is imported.
-- **D22 (C).** Keys are strict or lax, and each table instance carries
-  repeated and dropped flags (§7.1).
+- **D22 (C).** Keys are strict or lax, and each value carries the rows it comes
+  from (§7.1; until 2026-12-31, repeated and dropped flags per instance).
 - **D23 (C).** An unproven join or aggregate is an error by default; a
   witness is evidence, not a precondition (§7.4).
 - **D24 (M).** No decorator. Names, tags, configuration and tests carry

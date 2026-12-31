@@ -59,22 +59,25 @@ def test_the_example_without_the_company_library(copy):
 
 TYPO = "unknown-column"
 JOIN = "undeclared-join"
+MANY = "many-to-many"
+TWICE = "fan-out"
+KEY = "output-key"
 
 # job, the text, the mistake, and the rule that finds it
 FAULTS = [
     ("revenue:order_totals", 'on="order_id", how="inner"',
      'on=orders["customer_id"] == totals["order_id"], how="inner"', JOIN),
     ("revenue:order_totals", 'F.to_date("ordered_at")', 'F.to_date("order_at")', TYPO),
-    ("revenue:category_sales", '== products["product_id"])', '== products["category_id"])', JOIN),
+    ("revenue:category_sales", '== products["product_id"])', '== products["category_id"])', MANY),
     ("revenue:category_sales", 'F.avg("unit_price")', 'F.avg("price")', TYPO),
     ("revenue:revenue_vs_payments", '.join(lines, "order_id")',
-     '.crossJoin(lines.drop("order_id"))', JOIN),
+     '.crossJoin(lines.drop("order_id"))', MANY),
     ("revenue:revenue_vs_payments", 'F.max("paid_at")', 'F.max("settled_at")', TYPO),
     ("customers:segment_at_order", '"h.segment"', '"h.segmnt"', TYPO),
     ("customers:refresh_customer_summary", 'customers.join(activity, "customer_id", "left")',
-     'customers.join(activity, customers.customer_id == activity.orders, "left")', JOIN),
+     'customers.join(activity, customers.customer_id == activity.orders, "left")', MANY),
     ("customers:first_and_last_order", 'Window.partitionBy("customer_id").orderBy(F.col',
-     'Window.partitionBy("channel").orderBy(F.col', JOIN),
+     'Window.partitionBy("channel").orderBy(F.col', MANY),
     ("customers:refresh_customer_summary", '"t.customer_id = s.customer_id"',
      '"t.customer_id = s.orders"', JOIN),
     ("customers:refresh_customer_summary", "t.status <> s.status", "t.state <> s.status", TYPO),
@@ -93,22 +96,32 @@ FAULTS = [
     ("stock:reorder_report", '["product_id", "store_id"], "left")',
      '["product_id"], "left").drop("store_id").withColumn("store_id", F.lit(1))', JOIN),
     ("finance:vat_report", "c.customer_id = s.customer_id", "c.customer_id = s.order_id", JOIN),
-    ("finance:vat_report", " AND f.rate_date = s.day", "", JOIN),
+    ("finance:vat_report", " AND f.rate_date = s.day", "", MANY),
     ("stock:product_attributes", '"attributes"', '"attribute"', TYPO),
     ("finance:vat_report", "n.vat_rate / (1", "n.rate / (1", TYPO),
-    ("finance:refund_rate", " AND r.line_no = l.line_no", "", JOIN),
+    ("finance:refund_rate", " AND r.line_no = l.line_no", "", MANY),
     ("finance:refund_rate", "p.product_id = x.product_id", "p.product_id = x.sold", JOIN),
+    # Rows counted twice
+    ("finance:refund_rate", "SUM(quantity) AS returned\n            FROM refunds "
+     "GROUP BY order_id, line_no", "quantity AS returned\n            FROM refunds", TWICE),
+    ("revenue:revenue_vs_payments", '.groupBy("order_id").agg(F.sum(net_amount()).alias("due"))',
+     '.select("order_id", net_amount().alias("due"))', KEY),
+    ("revenue:order_totals", "return (\n        orders.filter", "return (\n        order_lines.select"
+     '("order_id").join(orders, "order_id").filter', KEY),
+    ("revenue:build_daily_revenue", 'read_table("customers").select("customer_id", "country_code")',
+     'read_table("customers").join(orders, "customer_id").select("customer_id", "country_code")', MANY),
+    ("finance:vat_report", "o.order_id, o.customer_id, o.currency, CAST(o.ordered_at AS DATE) AS day,",
+     "o.order_id, o.customer_id, o.currency, CAST(o.ordered_at AS DATE) AS day, "
+     "SUM(o.store_id) AS stores,", TWICE),
+    ("stock:reorder_report", 'self.movements.groupBy("product_id", "store_id").agg(\n            '
+     'F.sum("quantity")', 'self.movements.join(self.stores, "store_id").groupBy("product_id", '
+     '"store_id").agg(\n            F.count("store_name")', TWICE),
 ]  # fmt: skip
 
 # Mistakes that pass today, and what would find them. A change that finds one fails here.
 MISSED = [
     # The columns compared do follow a relationship, only not the one that was meant.
     ("revenue:category_sales", 'F.col("parent_category_id") ==', 'F.col("category_id") =='),
-    # Rows counted twice: stage 4.
-    ("finance:refund_rate", "SUM(quantity) AS returned\n            FROM refunds "
-     "GROUP BY order_id, line_no", "quantity AS returned\n            FROM refunds"),
-    ("revenue:revenue_vs_payments", '.groupBy("order_id").agg(F.sum(net_amount()).alias("due"))',
-     '.select("order_id", net_amount().alias("due"))'),
 ]  # fmt: skip
 
 

@@ -27,9 +27,14 @@ def equal(a, b, nulls=False):
     return a == b if nulls else a is not None and a == b
 
 
+def side(row, column):
+    """What a join compares: a column, or something computed from the row."""
+    return row[column] if column is not None else sum(value or 0 for value in row.values()) % 3
+
+
 def join_rows(kind, left, right, names, pairs):
     def met(a, b):
-        return all(equal(a[p.left], b[p.right], p.nulls) for p in pairs)
+        return all(equal(side(a, p.left), side(b, p.right), p.nulls) for p in pairs)
 
     if kind in ("semi", "anti"):
         return [a for a in left if any(met(a, b) for b in right) == (kind == "semi")]
@@ -159,7 +164,11 @@ class Plan:
         other, more, others = self.relation(self.choose.randint(0, 1))
         kind = self.choose.choice(KINDS)
         pairs = [
-            Pair(self.choose.choice(columns), self.choose.choice(more), self.choose.random() < 0.3)
+            Pair(
+                self.choose.choice([*columns, None]),
+                self.choose.choice([*more, None]),
+                self.choose.random() < 0.3,
+            )
             for _ in range(self.choose.choice([0, 1, 1, 1, 2]))
         ]
         self.steps.append(f"{kind} join on {pairs}")
@@ -221,11 +230,12 @@ WRONG = {
         "needed = {c for c in needed if c in made}\n        if needed:",
     ),
     "a key goes with NULLs in the constants": ("needed = key.columns - facts.constant", "needed = key.columns - facts.constant - facts.required"),
-    "semi join, <=> rejects NULL": ("for p in pairs if not p.nulls])", "for p in pairs])"),
+    "semi join, <=> rejects NULL": ("for p in pairs if not p.nulls and p.left", "for p in pairs if p.left"),
     "inner join, <=> rejects NULL": ("for p in pairs if not p.nulls for column", "for p in pairs for column"),
     "inner join, left keys always": ("[*left.keys] * right_once + [*right.keys]", "[*left.keys] + [*right.keys]"),
-    "inner join, right keys always": ("[*right.keys] * left_once\n        matched", "[*right.keys]\n        matched"),
+    "inner join, right keys always": ("[*right.keys] * left_once\n        both_sides", "[*right.keys]\n        both_sides"),
     "inner join, the sides swapped": ("[*left.keys] * right_once + [*right.keys] * left_once", "[*left.keys] * left_once + [*right.keys] * right_once"),
+    "a computed side finds a row": ("{p.right: p.nulls for p in pairs if p.right is not None}", "{p.right or min(right.required, default=None): p.nulls for p in pairs}"),
     "a union of keys is strict": ("a.strict and b.strict", "a.strict or b.strict"),
     "a union of keys needs one side": ("Key(a.columns | b.columns,", "Key(a.columns,"),
     "left join, left keys always": ("both + [*left.keys] * right_once + lax_right", "both + [*left.keys] + lax_right"),
@@ -234,7 +244,7 @@ WRONG = {
     "left join, an empty key of the right": ("for key in right.keys if key.columns]", "for key in right.keys]"),
     "left join, right columns filled": ("_facts(keys, left.required, equal", "_facts(keys, left.required | right.required, equal"),
     "left join, right constants": ("equal, left.constant)", "equal, left.constant | right.constant)"),
-    "left join, columns compared are equal": ("return _facts(keys, left.required, equal,", "return _facts(keys, left.required, [*equal, *((p.left, p.right) for p in pairs)],"),
+    "left join, columns compared are equal": ("return _facts(keys, left.required, equal,", "return _facts(keys, left.required, [*equal, *((p.left, p.right) for p in pairs if None not in (p.left, p.right))],"),
     "full join, a key of NULLs": ("k.strict and bool(k.columns & filled)", "k.strict"),
     "full join, left keys stay strict": ("lax_left = [Key(key.columns, False)", "lax_left = [Key(key.columns, key.strict)"),
     "full join, left keys always": ("lax_left * right_once", "lax_left"),

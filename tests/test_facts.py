@@ -2,6 +2,9 @@
 
 Random DataFrame jobs are traced. SQLite runs the SQL that the trace made, on random data that
 keeps to the contract, and every key and constant that was claimed has to hold there.
+
+The same SQL also runs with a column added for each row that a value is said to come from. Then
+the values have to depend on those rows alone, and be there once where that was claimed.
 """
 
 import json
@@ -38,6 +41,7 @@ recorder = layer.Recorder(TABLES, ())
 spark = layer.install(recorder)
 from pyspark.sql import Window, functions as F
 from sqlglot import ErrorLevel, exp
+from dazsqlcheck.plan import Row, once
 
 
 class Job:
@@ -124,11 +128,19 @@ class Job:
         frame = frame.withColumn(name, function().over(window))
         return frame.filter(F.col(name) == self.choose.choice([1, 1, 2]))
 
+    def total(self, frame):
+        window = Window.partitionBy(*self.some(frame, 0, 2))
+        a = F.col(self.choose.choice(frame.columns))
+        return frame.withColumn(self.name(), F.sum(a).over(window) + self.choose.choice([a, 1]))
+
     def first(self, frame):
         return frame.limit(self.choose.choice([1, 1, 2]))
 
     def union(self, frame):
-        return frame.union(frame.filter(self.condition(frame.columns)))
+        other = self.choose.choice([
+            frame.filter(self.condition(frame.columns)), frame.select(*reversed(frame.columns)),
+        ])
+        return frame.union(other)
 
     def subtract(self, frame):
         other = frame.filter(self.condition(frame.columns))
@@ -161,24 +173,121 @@ def sqlite(query):
     return query.sql("sqlite", unsupported_level=ErrorLevel.RAISE)
 
 
-seen = set()
+class NotNamed(Exception):
+    pass
+
+
+def with_rows(query, known):
+    # Add the columns that name rows to a query. Gives it, and their names less the first '@'.
+    if not isinstance(query, exp.Select):
+        if isinstance(query, exp.Union) and not query.args.get("distinct"):
+            raise NotNamed  # its rows depend on the column
+        return numbered(query), [""]
+    if query.args.get("distinct"):
+        return numbered(query), [""]
+    if query.args.get("group") or query.args.get("having") or any(
+        not call.find_ancestor(exp.Window) for c in query.selects for call in c.find_all(exp.AggFunc)
+        if call.parent_select is query
+    ):
+        return named(query, {"group": "ROW_NUMBER() OVER ()"}), ["group"]
+    made = {}
+    for part in (query.args["from_"], *(query.args.get("joins") or [])):
+        if isinstance(part, exp.Join) and part.kind in ("SEMI", "ANTI"):
+            continue
+        source, inner = part.this, [""]
+        name = source.alias_or_name
+        if isinstance(source, exp.Subquery):
+            changed, inner = with_rows(source.this, known)
+            source.set("this", changed)
+        elif source.name in known:
+            inner = known[source.name]
+        else:
+            made[name] = f"{name}.rowid"
+            continue
+        made |= {f"{name}.{i}".rstrip("."): f'{name}."@{i}"' for i in inner}
+    return named(query, made), list(made)
+
+
+def named(query, made):
+    for name, value in made.items():
+        query.append("expressions", exp.alias_(value, f"@{name}", quoted=True))
+    return query
+
+
+def numbered(query):
+    return named(exp.select("*").from_(query.subquery("q")), {"": "ROW_NUMBER() OVER ()"})
+
+
+def all_with_rows(query, known):
+    query, steps = query.copy(), dict(known)
+    before = query.args.pop("with_", None)
+    for step in before.expressions if before else ():
+        changed, steps[step.alias] = with_rows(step.this, steps)
+        step.set("this", changed)
+    result, names = with_rows(query, steps)
+    if before:
+        result.set("with_", before)
+    return result, names
+
+
+def claims(relation):
+    # For each column the rows behind it, and with which other columns they are there once.
+    columns = {o.name: o for o in relation}
+    return [
+        [o.name, sorted(map(str, o.rows)),
+         [by for by in [None, *columns] if once(columns, relation.facts, o.rows, [by])]]
+        for o in relation if o.rows and not any("total" in r.path for r in o.rows)
+    ]
+
+
+def plain(columns):
+    return sorted(c for c in columns if not isinstance(c, Row))
+
+
+seen, known = set(), {}
 for seed in range(int(sys.argv[1]), int(sys.argv[2])):
     job = Job(seed)
     frame = job.build(job.choose.randint(2, 5))
-    facts = recorder.read(frame.expression).facts
+    relation = recorder.read(frame.expression)
+    facts = relation.facts
     query = frame.expression.copy()
     for column, name in zip(query.selects, frame.columns):
         assert column.alias_or_name.lower() == name.lower()
     # SQLite has to be able to read the views too.
     views = {n: sqlite(v.expression) for n, v in spark.temp_views.items() if n not in seen}
     seen |= views.keys()
+    try:
+        for name in views:
+            view, known[name] = all_with_rows(spark.temp_views[name].expression, known)
+            views[name] = sqlite(view)
+        rows = sqlite(all_with_rows(frame.expression, known)[0])
+    except (NotNamed, KeyError):
+        rows = None
     print(json.dumps({
         "seed": seed, "steps": job.steps, "sql": sqlite(query), "views": views,
-        "keys": [[sorted(k.columns), k.strict] for k in facts.keys],
-        "required": sorted(facts.required), "constant": sorted(facts.constant),
-        "equal": [sorted(group) for group in facts.equal],
+        "keys": [[plain(k.columns), k.strict] for k in facts.keys if plain(k.columns) == sorted(k.columns, key=str)],
+        "required": plain(facts.required), "constant": plain(facts.constant),
+        "equal": [plain(group) for group in facts.equal],
+        "rows": rows, "claims": claims(relation) if rows else [],
     }))
 """
+
+
+def rows_refuted(claims, rows):
+    """The first claim about where values come from that the rows break, if any."""
+    for column, behind, single in claims:
+        values, met = {}, {by: set() for by in single}
+        for row in rows:
+            read = tuple(row[f"@{name}"] for name in behind)
+            if None in read:
+                continue
+            if values.setdefault(read, row[column]) != row[column]:
+                return f"{column} is not decided by {behind}"
+            for by, seen in met.items():
+                if (found := (read, by and row[by])) in seen:
+                    return f"{column} is there twice with one value of {by}"
+                seen.add(found)
+    return None
 
 
 def dataset(seed):
@@ -217,7 +326,7 @@ def test_what_is_claimed_of_a_job_holds(part, databases):
         [sys.executable, "-c", TRACE, *arguments], capture_output=True, text=True, encoding="utf-8"
     )
     assert done.returncode == 0, done.stderr[-3000:]
-    claims, rows_seen = 0, 0
+    claims, rows_seen, sums = 0, 0, 0
     for line in done.stdout.splitlines():
         job = json.loads(line)
         facts = Facts(
@@ -233,12 +342,21 @@ def test_what_is_claimed_of_a_job_holds(part, databases):
             found = database.execute(job["sql"])
             names = [column[0].lower() for column in found.description]
             rows = [dict(zip(names, row, strict=True)) for row in found]
+            if job["rows"]:
+                found = database.execute(job["rows"])
+                names = [column[0].lower() for column in found.description]
+                named = [dict(zip(names, row, strict=True)) for row in found]
+                assert len(named) == len(rows)
+                broken = rows_refuted(job["claims"], named)
+                assert broken is None, f"{job}\n{broken}\n{named}"
+                sums += len(job["claims"])
             for name in reversed(job["views"]):
                 database.execute(f"DROP VIEW {name}")
             broken = refuted(facts, rows)
             assert broken is None, f"{job}\n{broken}\n{rows}"
             rows_seen += len(rows)
     assert claims > JOBS / 2 and rows_seen > JOBS * DATASETS  # or this shows nothing
+    assert sums > JOBS * DATASETS
 
 
 def test_columns_of_unknown_type_are_not_alike():

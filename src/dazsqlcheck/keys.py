@@ -3,6 +3,9 @@
 A function here takes what is known of its inputs and returns what is known of its result. It
 holds for all data that keeps to the contract; what is not certain is left out. Columns are any
 hashable values, and those of two inputs of a join have to differ.
+
+A column may also stand for a whole row: `number` it, and it has a value of its own in each. After
+a join it tells whether that row is there more than once.
 """
 
 from collections.abc import Hashable, Iterable, Mapping
@@ -10,7 +13,7 @@ from dataclasses import dataclass, replace
 from itertools import product
 
 Column = Hashable
-MOST_KEYS = 12  # joins of joins multiply them, and leaving one out is safe
+MOST_KEYS = 32  # joins of joins multiply them, and leaving one out is safe
 
 
 @dataclass(frozen=True)
@@ -142,11 +145,12 @@ def select(
 class Pair:
     """A column of the left and one of the right that a join sets equal.
 
+    None is something computed from that side, which has one value for each of its rows.
     ``nulls`` is for ``<=>``, where NULL meets NULL.
     """
 
-    left: Column
-    right: Column
+    left: Column | None
+    right: Column | None
     nulls: bool = False
 
 
@@ -158,6 +162,15 @@ def meets_one(facts: Facts, columns: Mapping[Column, bool]) -> bool:
     return facts.unique(columns, [column for column, nulls in columns.items() if nulls])
 
 
+def meet_once(left: Facts, right: Facts, pairs: Iterable[Pair]) -> tuple[bool, bool]:
+    """Whether each row of the right meets at most one of the left, and the other way round."""
+    pairs = list(pairs)
+    return (
+        meets_one(left, {p.left: p.nulls for p in pairs if p.left is not None}),
+        meets_one(right, {p.right: p.nulls for p in pairs if p.right is not None}),
+    )
+
+
 def join(kind: str, left: Facts, right: Facts, pairs: Iterable[Pair] = ()) -> Facts:
     """A join: inner, left, right, full, semi or anti. Without pairs, each row meets every row."""
     pairs = list(pairs)
@@ -166,9 +179,8 @@ def join(kind: str, left: Facts, right: Facts, pairs: Iterable[Pair] = ()) -> Fa
     if kind == "anti":
         return left
     if kind == "semi":
-        return where(left, required=[p.left for p in pairs if not p.nulls])
-    left_once = meets_one(left, {p.left: p.nulls for p in pairs})
-    right_once = meets_one(right, {p.right: p.nulls for p in pairs})
+        return where(left, required=[p.left for p in pairs if not p.nulls and p.left is not None])
+    left_once, right_once = meet_once(left, right, pairs)
     both = [
         Key(a.columns | b.columns, a.strict and b.strict) for a, b in product(left.keys, right.keys)
     ]
@@ -176,11 +188,14 @@ def join(kind: str, left: Facts, right: Facts, pairs: Iterable[Pair] = ()) -> Fa
     # In an outer join, rows without a partner are NULL in every column of the other side.
     if kind == "inner":
         keys = both + [*left.keys] * right_once + [*right.keys] * left_once
+        both_sides = [
+            (p.left, p.right) for p in pairs if p.left is not None and p.right is not None
+        ]
         matched = [column for p in pairs if not p.nulls for column in (p.left, p.right)]
         return _facts(
             keys,
-            left.required.union(right.required, matched),
-            [*equal, *((p.left, p.right) for p in pairs)],
+            left.required.union(right.required, (c for c in matched if c is not None)),
+            [*equal, *both_sides],
             left.constant | right.constant,
         )
     lax_left = [Key(key.columns, False) for key in left.keys if key.columns]

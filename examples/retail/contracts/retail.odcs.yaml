@@ -204,6 +204,7 @@ schema:
         primaryKeyPosition: 2
       - name: product_id
         physicalType: bigint
+        required: true
         relationships:
           - type: foreignKey
             to: products.product_id
@@ -279,11 +280,13 @@ schema:
         primaryKeyPosition: 1
       - name: product_id
         physicalType: bigint
+        required: true
         relationships:
           - type: foreignKey
             to: products.product_id
       - name: store_id
         physicalType: int
+        required: true
         relationships:
           - type: foreignKey
             to: stores.store_id

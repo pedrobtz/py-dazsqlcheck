@@ -11,6 +11,16 @@
 - Keys are followed through a job. A join of a table with itself needs no relationship if one
   side has one row per value of the columns compared: grouped, without duplicates, ranked to
   the first row, or by the table's own key. Nor does a join with a single row.
+- Many-to-many joins and sums that may count a value twice are errors, and so is a `MERGE`
+  in which several source rows may match one target row. An inner join on a foreign key
+  that may be NULL, and a filter that undoes an outer join, are warnings. Each can be
+  allowed by its join or its sum.
+- `check(key=...)`, or `-> Annotated[DataFrame, "key:a, b"]` on the function, states the key
+  that the result should have.
+- SQL with subqueries inside subqueries is read in no time. Five levels took half a minute.
+- `DataFrame.agg({"column": "sum"})` works.
+- A join or merge on several conditions in one text, as `F.expr("a.x = b.x AND a.y = b.y")`, is
+  read. It was reported as a join with no equality.
 - A pytest plugin fails a test that makes a report and never looks at it.
 - `examples/retail`: 18 jobs of a made-up retailer, with their contract and tests.
 - `[tool.dazsqlcheck.readers]` in `pyproject.toml` names the functions of other libraries

@@ -31,13 +31,13 @@ TABLES = {
     "categories": "category_id integer!, category_name string, parent_category_id integer",
     "orders": "order_id long!, customer_id long, store_id integer, channel string, "
     "status string, currency string, ordered_at timestamp, shipping struct",
-    "order_lines": "order_id long!, line_no integer!, product_id long, quantity integer, "
+    "order_lines": "order_id long!, line_no integer!, product_id long!, quantity integer, "
     "unit_price decimal(10,2), discount decimal(10,2)",
     "payments": "payment_id long!, order_id long, method string, amount decimal(12,2), "
     "paid_at timestamp, status string",
     "refunds": "refund_id long!, order_id long, line_no integer, quantity integer, "
     "amount decimal(12,2), refunded_at timestamp",
-    "stock_movements": "movement_id long!, product_id long, store_id integer, "
+    "stock_movements": "movement_id long!, product_id long!, store_id integer!, "
     "moved_at timestamp, quantity integer, reason string",
     "web_events": "event_id string!, visitor_id string, customer_id long, event_type string, "
     "page_url string, event_at timestamp, payload string",

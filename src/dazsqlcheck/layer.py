@@ -26,15 +26,18 @@ from sqlglot.tokens import Tokenizer
 from dazsqlcheck import keys
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
 from dazsqlcheck.plan import (
+    PIVOT,
     SUBTOTALS,
     Join,
     Origin,
     Output,
     Plans,
     Relation,
+    Repeat,
     Unreadable,
     Unresolved,
     declared,
+    new_rows,
     struct_fields,
 )
 from dazsqlcheck.report import ERROR, WARNING, Finding
@@ -130,7 +133,10 @@ class Recorder:
         self.proven: list[str] = []
         self.joins = 0
         self.outputs = 0
-        self.plans = Plans(self._join, self._opaque_field)
+        self.plans = Plans(self)
+        self.placed: dict[int, tuple[Place, str]] = {}  # where each join is, and its name
+        self.merging = False
+        self.merged: Join | None = None
         self.views: dict[str, str] = {}  # temporary views and tables written, by name
         self.stored: dict[str, str] = {}  # name inside the plan, by name in the contract
         self.waiting: list[Merge] = []  # merges that are not executed yet
@@ -143,9 +149,10 @@ class Recorder:
                 keys.Key(frozenset(c.lower() for c in key.columns), key.strict)
                 for key in table.keys
             ]
-            self.plans.sources[name] = Relation(
+            self.plans.sources[name] = new_rows(
                 (Output(c.name.lower(), Origin(table.name, c.name), c.type) for c in table.columns),
                 keys.scan(declared_keys, [c.name.lower() for c in table.columns if not c.nullable]),
+                table.name,
             )
 
     @contextmanager
@@ -233,47 +240,105 @@ class Recorder:
             )
         self.fail("unknown-column", f"no column {name}{did_you_mean(name, candidates)}")
 
-    def _opaque_field(self, what: str) -> None:
+    # What `Plans` tells
+
+    def opaque_field(self, what: str) -> None:
         self.add("unknown", WARNING, f"cannot tell whether it exists: {what}")
 
-    def _join(self, join: Join) -> None:
+    def joined(self, join: Join) -> None:
         self.joins += 1
+        about = self._name(join)
+        self.placed[join.number] = self._place, about
         found = declared(join, self.relationships)
+        # A merge pairs rows and gives none, so it is looked at by itself.
+        many = not (join.left_once or join.right_once or join.kind in ("semi", "anti"))
+        many = many and not self.merging
+        if self.merging:
+            self.merged = join
         file, line = self._place
-        if found:
+        if found and not many:
             self.proven.append(f"join {file}:{line}  {found}, declared")
-            return
-        if join.one_per:
+            if join.kind == "inner" and not self.merging:
+                self._lost(join, found)
+        elif join.one_per:
             each = " and ".join(dict.fromkeys(map(str, join.one_per)))
             self.proven.append(f"join {file}:{line}  one side has one row per {each}")
-            return
-        if join.single and not join.equalities:
+        elif join.single and not join.equalities:
             self.proven.append(f"join {file}:{line}  one side has at most one row")
-            return
-        self.add("undeclared-join", ERROR, *self._why(join))
+        elif not many:
+            self.add("undeclared-join", ERROR, self._undeclared(join), about)
+        else:
+            why = "neither side is known to have one row for each row of the other"
+            follows = f"the join follows {found}, but {why}"
+            message = follows if found else self._undeclared(join, f", and {why}")
+            self.add("many-to-many", ERROR, message, about)
 
-    def _why(self, join: Join) -> tuple[str, str]:
-        """What is wrong with a join, and what `allow` calls it."""
+    def _name(self, join: Join) -> str:
+        """What `allow` calls a join."""
         if not join.equalities:
-            if join.has_condition:
-                why = "no equality: it sets no column of one side equal to one of the other"
-            else:
-                why = "no condition: each row meets every row"
-            return f"the join has {why}", why.split(":")[0]
-        pairs = [
+            return "no equality" if join.has_condition else "no condition"
+        return " and ".join(
             " = ".join(
                 str(origin) if origin else f"{name} (computed)"
                 for origin, name in zip((e.left, e.right), e.names, strict=True)
             )
             for e in join.equalities
-        ]
-        about = " and ".join(pairs)
-        message = f"no declared relationship covers {about}"
+        )
+
+    def _undeclared(self, join: Join, more: str = "") -> str:
+        """Why a join is not one that the contract declares."""
+        if not join.equalities:
+            if join.has_condition:
+                why = "it sets no column of one side equal to one of the other"
+            else:
+                why = "each row meets every row"
+            return f"the join has {self._name(join)}: {why}{more}"
+        message = f"no declared relationship covers {self._name(join)}{more}"
         if any(e.left is None or e.right is None for e in join.equalities):
-            return message, about
+            return message
         tables = {o.table for e in join.equalities for o in (e.left, e.right) if o}
         near = [r for r in self.relationships if {r.table, r.to_table} == tables]
-        return message + "".join(f"\ndeclared between them: {link}" for link in near), about
+        return message + "".join(f"\ndeclared between them: {link}" for link in near)
+
+    def _lost(self, join: Join, link: Relationship) -> None:
+        """Rows that an inner join leaves out because they point at nothing."""
+        empty = [
+            str(origin)
+            for e in join.equalities
+            for origin, nullable in zip((e.left, e.right), e.nullable, strict=True)
+            if nullable and origin and origin.table == link.table and origin.column in link.columns
+        ]
+        if empty:
+            self.add(
+                "row-loss",
+                WARNING,
+                f"{' and '.join(dict.fromkeys(empty))} may be NULL, and an inner join leaves such "
+                f"{link.table} rows out. Use a left join, or filter them out before",
+                self._name(join),
+            )
+
+    def undone(self, join: int, column: str) -> None:
+        (file, line), about = self.placed.get(join, ((None, None), ""))
+        where = f" at {file}:{line}" if file else ""
+        self.add(
+            "row-loss",
+            WARNING,
+            f"this needs {column}, which is NULL in the rows that the outer join{where} keeps for "
+            "want of a partner, so they are lost. Use an inner join, or filter before the join",
+            about,
+        )
+
+    def counted_twice(self, repeat: Repeat) -> None:
+        row, cause = f"{repeat.row.label} row", repeat.cause
+        message = f"{repeat.call} reads {' and '.join(repeat.reads) or 'a value'}, but "
+        if cause is None:
+            message += f"one {row} may be there several times"
+        elif cause.join is None:
+            message += f"each {row} is there once per {cause.label}"
+        else:
+            (file, line), _ = self.placed.get(cause.join, ((None, None), ""))
+            message += f"the join at {file}:{line} repeats each {row} once per {cause.label} row"
+        self.add("fan-out", ERROR, f"{message}, so it counts more than once", repeat.call)
 
     # Tables
 
@@ -701,6 +766,7 @@ def _dataframe(recorder: Recorder) -> None:
         if name in _FILTERS or name in _SORTS:
             method = _over_dropped_columns(recorder, method, name in _FILTERS)
         setattr(DataFrame, name, _step(recorder, method, _NAMES.get(name), name in _NAMING, name))
+    DataFrame.agg = lambda self, *columns: self.groupBy().agg(*columns)  # as Spark does
     for name, returned in _ACTIONS.items():
         setattr(DataFrame, name, _action(recorder, name, returned))
     for name in ("show", "printSchema", "explain"):
@@ -852,6 +918,22 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
     def opaque(self: Any, function: Any, schema: Any, *_: Any, **__: Any) -> Any:
         return _opaque(recorder, self.session, "mapInPandas", schema)
 
+    drop_nulls = DataFrame.dropna
+
+    def dropna(self: Any, how: str = "any", thresh: Any = None, subset: Any = None) -> Any:
+        names = [subset] if isinstance(subset, str) else list(subset or self.columns)
+        if (
+            how != "any"
+            or thresh is not None
+            or len({*map(str.lower, self.columns)}) < len(self.columns)
+        ):
+            return drop_nulls(self, how, thresh, subset)
+        # SQLFrame counts the NULLs of a row, which says nothing of a single column.
+        condition = F.col(_quoted(names[0])).isNotNull()
+        for name in names[1:]:
+            condition = condition & F.col(_quoted(name)).isNotNull()
+        return self.where(condition)
+
     def rollup(self: Any, *columns: Any) -> Any:
         # The columns are those of groupBy, but the groups are not one row per value.
         group = self.groupBy(*columns)
@@ -875,6 +957,7 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
         "mapInArrow": opaque,
         "rollup": rollup,
         "cube": rollup,
+        "dropna": dropna,
         "subtract": lambda self, other: except_all(self, other).distinct(),
         "sample": sample,
         "randomSplit": lambda self, weights, seed=None: [self.copy() for _ in weights],
@@ -997,7 +1080,10 @@ def _grouped(recorder: Recorder) -> None:
         ]
         plain = copy.copy(self)
         plain.pivot_col = plain.pivot_values = None
-        return aggregate(plain, *made)
+        result = aggregate(plain, *made)
+        if group := result.expression.args.get("group"):
+            group.meta[PIVOT] = str(self.pivot_col).replace("`", "").split(".")[-1].lower()
+        return result
 
     GroupedData.agg = agg
     GroupedData._get_function_applied_columns = applied
@@ -1235,7 +1321,12 @@ class Merge(Strict):
         with recorder.at(self._place):
             if not self._clauses:
                 recorder.fail("not-checked", "a merge needs at least one WHEN clause")
-            both = self._target.join(self._source, _expression(self._condition))
+            recorder.merging, recorder.merged = True, None
+            try:
+                both = self._target.join(self._source, _expression(self._condition))
+            finally:
+                recorder.merging = False
+            self._check_matches(recorder.merged)
         if str(session.conf.get(EVOLUTION)).lower() == "true":
             self._evolves = True
         for clause in self._clauses:
@@ -1244,6 +1335,21 @@ class Merge(Strict):
         recorder.outputs += 1
         rows = ("affected", "updated", "deleted", "inserted")
         return session.createDataFrame([], ", ".join(f"num_{r}_rows bigint" for r in rows))
+
+    def _check_matches(self, join: Join | None) -> None:
+        """Delta stops if two source rows change one target row, unless both just delete it."""
+        matched = [clause for clause in self._clauses if clause.row == BOTH]
+        deletes = [c for c in matched if c.kind == "DELETE" and c.condition is None]
+        if join is None or join.right_once or not matched or matched == deletes[:1]:
+            return
+        about = self._recorder.placed[join.number][1]
+        self._recorder.add(
+            "repeated-source",
+            ERROR,
+            f"several source rows may match one target row on {about}, and Delta stops with an "
+            "error when they do. Group the source, or keep one row of each",
+            about,
+        )
 
     def _check(self, clause: Clause, frames: dict[str, Any]) -> None:
         used = [] if clause.condition is None else [_expression(clause.condition)]
