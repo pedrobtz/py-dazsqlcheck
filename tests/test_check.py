@@ -316,7 +316,21 @@ def test_a_column_is_not_given_to_the_wrong_frame(job):
             return pair.join(customers, pair.i == customers.customer_id)
         """
     )
-    assert "orders.order_id = customers.customer_id" in report.findings[1].message, str(report)
+    [finding] = report.findings  # a and b have one row per order
+    assert "orders.order_id = customers.customer_id" in finding.message, str(report)
+
+
+def test_one_column_object_used_twice_after_a_join(job):
+    report = job(
+        """
+        def f(orders: DataFrame, customers: DataFrame):
+            c = F.col("amount")
+            both = orders.join(customers, "customer_id")
+            a = both.groupBy("country").agg(F.sum(c).alias("a"), F.count(c).alias("b"))
+            return a, both.select(c, (c + 1).alias("d"), c.alias("e")), orders.select(c)
+        """
+    )
+    assert report.findings == (), report
 
 
 def test_an_unknown_column_that_the_job_swallows_is_still_reported(job):
@@ -527,8 +541,8 @@ def test_undeclared_join(job, case):
 
 PAIRS = "a = orders.groupBy('customer_id').agg(F.sum('amount').alias('total'))\n    "
 
-# Both sides have one row per value of the same column, so no row is repeated.
-GROUPED = {
+# A side with one row per value of the column repeats no row of the other.
+ONE_PER_VALUE = {
     "by name": "b = orders.groupBy('customer_id').count()\n    return a.join(b, 'customer_id', 'left')",
     "after more steps": "b = orders.filter('amount > 1').groupBy('customer_id').count()"
     ".withColumn('x', F.lit(1)).filter('count > 1').withColumnRenamed('customer_id', 'c')\n"
@@ -539,23 +553,50 @@ GROUPED = {
     "sql": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY 1) x"
     " JOIN (SELECT customer_id AS k FROM orders GROUP BY customer_id HAVING COUNT(*) > 1) y"
     " ON x.customer_id = y.k')",
+    "a group and its source": "return orders.join(a, 'customer_id')",
+    "a group and its source, left": "return a.join(orders, 'customer_id', 'left')",
+    "a group and more than its source": "return orders.join(customers, 'customer_id')"
+    ".join(a, 'customer_id')",
+    "a table and its own key": "return orders.alias('x').join(orders.alias('y'),"
+    " F.col('x.order_id') == F.col('y.order_id'))",
+    "the first of each": "w = Window.partitionBy('customer_id').orderBy('order_date')\n"
+    "    b = orders.withColumn('n', F.row_number().over(w)).filter('n = 1').drop('n')\n"
+    "    return orders.join(b, 'customer_id')",
+    "the first of each, kept to the join": "w = Window.partitionBy('customer_id').orderBy('order_id')\n"
+    "    b = orders.select('customer_id', F.row_number().over(w).alias('n')).alias('b')\n"
+    "    return orders.alias('o').join(b, (F.col('o.customer_id') == F.col('b.customer_id'))"
+    " & (F.col('b.n') == 1), 'left')",
+    "without duplicates": "return orders.join(orders.select('customer_id').distinct(), 'customer_id')",
+    "without duplicates of a column": "return orders.join("
+    "orders.dropDuplicates(['customer_id']).select('customer_id', 'amount'), 'customer_id')",
+    "part of a key, the rest fixed": "b = items.filter(F.col('line_no') == 1).select('order_id', 'qty')\n"
+    "    return items.join(b, 'order_id')",
+    "a key after a function of the job": "u = F.udf(lambda x: x)\n"
+    "    return orders.join(a.withColumn('v', u('total')), 'customer_id')",
+    "some of a group": "b = a.select('customer_id').subtract(customers.select('customer_id'))\n"
+    "    return orders.join(b, 'customer_id')",
+    "sql qualify": "return spark.sql('SELECT o.order_id FROM orders o JOIN (SELECT customer_id FROM orders"
+    " QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY amount) = 1) f"
+    " ON o.customer_id = f.customer_id')",
+    "sql without JOIN": "return spark.sql('SELECT o.order_id FROM orders o, (SELECT customer_id, COUNT(*) AS n"
+    " FROM orders GROUP BY customer_id) c WHERE o.customer_id = c.customer_id')",
 }
 
 
-@pytest.mark.parametrize("case", GROUPED)
-def test_two_groups_by_one_column_may_be_joined(job, case):
+@pytest.mark.parametrize("case", ONE_PER_VALUE)
+def test_a_join_to_one_row_per_value(job, case):
     report = job(
-        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{GROUPED[case]}\n", items="order_items"
+        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{ONE_PER_VALUE[case]}\n",
+        items="order_items",
     )
     assert report.findings == (), str(report)
-    assert "one row per" in report.proven[0]
+    assert "one row per" in report.proven[-1]
 
 
-NOT_GROUPED = {
-    "one side is not": "return a.join(orders, 'customer_id')",
+MORE_PER_VALUE = {
     "neither side is": "return orders.alias('x').join(orders.alias('y'), 'customer_id')",
     "grouped by more": "b = orders.groupBy('customer_id', 'order_date').count()\n"
-    "    return a.join(b, 'customer_id')",
+    "    return orders.join(b, 'customer_id')",
     "half of the columns": "c = items.groupBy('order_id', 'line_no').count()\n"
     "    return c.join(c.withColumnRenamed('count', 'n'), 'order_id')",
     "another column": "b = orders.groupBy('order_id').count()\n"
@@ -563,40 +604,74 @@ NOT_GROUPED = {
     "the same name in another table": "b = parcels.groupBy('order_id').count()\n"
     "    return b.join(orders.groupBy('order_id').agg(F.max('amount')), 'order_id')",
     "a column it is not grouped by": "b = orders.groupBy('order_id').agg(F.max('customer_id').alias('customer_id'))\n"
-    "    return a.join(b, 'customer_id')",
+    "    return orders.join(b, 'customer_id')",
     "a group column left out": "b = orders.groupBy('customer_id', 'order_date').count().select('customer_id')\n"
-    "    return a.join(b, 'customer_id')",
+    "    return orders.join(b, 'customer_id')",
     "exploded": "b = orders.groupBy('customer_id').agg(F.collect_list('amount').alias('l'))"
-    ".select('customer_id', F.explode('l').alias('v'))\n    return a.join(b, 'customer_id')",
+    ".select('customer_id', F.explode('l').alias('v'))\n    return orders.join(b, 'customer_id')",
     "exploded with stack": "b = orders.groupBy('customer_id').count()"
-    ".selectExpr('customer_id', 'stack(2, 1, 2) as v')\n    return a.join(b, 'customer_id')",
+    ".selectExpr('customer_id', 'stack(2, 1, 2) as v')\n    return orders.join(b, 'customer_id')",
     "joined to more rows": "b = orders.groupBy('customer_id').count().alias('g').join(orders.alias('o'),"
     " F.col('g.count') == F.col('o.order_id')).select('g.customer_id')\n"
-    "    return a.join(b, 'customer_id')",
-    "united": "b = a.union(a)\n    return a.join(b.select(F.col('customer_id').alias('c')), F.col('c') == a.customer_id)",
-    "rollup": "b = orders.rollup('customer_id').count()\n    return a.join(b, 'customer_id')",
-    "cube": "b = orders.cube('customer_id').count()\n    return a.join(b, 'customer_id')",
+    "    return orders.join(b, 'customer_id')",
+    "ranked with ties": "w = Window.partitionBy('customer_id').orderBy('order_date')\n"
+    "    b = orders.withColumn('n', F.rank().over(w)).filter('n = 1').drop('n')\n"
+    "    return orders.join(b, 'customer_id')",
+    "the first two of each": "w = Window.partitionBy('customer_id').orderBy('order_date')\n"
+    "    b = orders.withColumn('n', F.row_number().over(w)).filter('n <= 2').drop('n')\n"
+    "    return orders.join(b, 'customer_id')",
+    "numbered and not filtered": "w = Window.partitionBy('customer_id').orderBy('order_date')\n"
+    "    b = orders.withColumn('n', F.row_number().over(w))\n    return orders.join(b, 'customer_id')",
+    "text that equals a number is not one text": 'return spark.sql("SELECT o.amount FROM orders o JOIN (SELECT DISTINCT `Ship Mode`, customer_id FROM orders WHERE `Ship Mode` = 1) b ON o.customer_id = b.customer_id")',
+    "text that equals a number column": 'return spark.sql("SELECT o.amount FROM orders o JOIN (SELECT DISTINCT `Ship Mode`, customer_id FROM orders WHERE `Ship Mode` = customer_id) b ON o.customer_id = b.customer_id")',
+    "a value of unknown type that equals a number": "return spark.sql(\"SELECT o.amount FROM orders o JOIN (SELECT DISTINCT m, customer_id FROM (SELECT CONCAT(`Ship Mode`, '') AS m, customer_id FROM orders) WHERE m = customer_id) b ON o.customer_id = b.customer_id\")",
+    "beside a list": 'return spark.sql("SELECT o.amount FROM orders o JOIN (SELECT g.customer_id FROM (SELECT customer_id, collect_list(amount) AS l FROM orders GROUP BY customer_id) g JOIN LATERAL explode(g.l) AS t(v)) b ON o.customer_id = b.customer_id")',
+    "text less numbers": 'return spark.sql("SELECT o.amount FROM orders o JOIN ((SELECT DISTINCT `Ship Mode` AS s FROM orders) EXCEPT ALL SELECT order_id FROM orders) b ON o.`Ship Mode` = b.s")',
+    "all but one part of a key": "b = items.filter(~(F.col('line_no') == 1)).select('order_id', 'qty')\n"
+    "    return items.join(b, 'order_id')",
+    "drawn with replacement": "return orders.join(a.sample(True, 2.0), 'customer_id')",
+    "united": "b = a.union(a)\n    return orders.join(b, 'customer_id')",
+    "rollup": "b = orders.rollup('customer_id').count()\n    return orders.join(b, 'customer_id')",
+    "cube": "b = orders.cube('customer_id').count()\n    return orders.join(b, 'customer_id')",
     "sql rollup": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders"
-    " GROUP BY ROLLUP (customer_id)) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " GROUP BY ROLLUP (customer_id)) x JOIN orders y"
     " ON x.customer_id = y.customer_id')",
     "sql with rollup": "return spark.sql('SELECT x.n FROM (SELECT customer_id, COUNT(*) AS n FROM orders"
-    " GROUP BY customer_id WITH ROLLUP) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " GROUP BY customer_id WITH ROLLUP) x JOIN orders y"
     " ON x.customer_id = y.customer_id')",
     "sql lateral view": "return spark.sql('SELECT x.n FROM (SELECT customer_id, v AS n FROM (SELECT"
     " customer_id, collect_list(amount) AS l FROM orders GROUP BY customer_id) LATERAL VIEW explode(l) t"
-    " AS v) x JOIN (SELECT customer_id FROM orders GROUP BY customer_id) y"
+    " AS v) x JOIN orders y"
     " ON x.customer_id = y.customer_id')",
 }
 
 
-@pytest.mark.parametrize("case", NOT_GROUPED)
+@pytest.mark.parametrize("case", MORE_PER_VALUE)
 def test_other_joins_of_a_table_with_itself_are_undeclared(job, case):
     report = job(
-        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{NOT_GROUPED[case]}\n",
+        f"def f(spark: SparkSession, {FRAMES}):\n    {PAIRS}{MORE_PER_VALUE[case]}\n",
         items="order_items",
     )
     assert "undeclared-join" in rules(report), str(report)
     assert set(rules(report)) == {"undeclared-join"}, str(report)
+
+
+@pytest.mark.parametrize(
+    "one, more",
+    [
+        ("orders.agg(F.max('amount').alias('m'))", "orders.groupBy('customer_id').agg(F.max('amount'))"),
+        ("orders.select(F.sum('amount').alias('m'))", "orders.select(F.lit(1).alias('m'))"),
+        ("orders.orderBy('amount').limit(1)", "orders.orderBy('amount').limit(2)"),
+        ("orders.filter('order_id = 7')", "orders.filter('order_id > 7')"),
+        ("spark.sql('SELECT MAX(amount) AS m FROM orders')", "spark.sql('SELECT amount AS m FROM orders')"),
+    ],
+)  # fmt: skip
+def test_a_join_with_a_single_row_needs_no_condition(job, one, more):
+    source = "def f(spark: SparkSession, orders: DataFrame, customers: DataFrame):\n    return "
+    report = job(f"{source}customers.crossJoin({one})\n")
+    assert report.findings == (), report
+    assert "one row" in report.proven[0]
+    assert rules(job(f"{source}customers.crossJoin({more})\n")) == ["undeclared-join"]
 
 
 def test_a_composite_key_split_over_two_instances_is_not_declared(job):
@@ -642,7 +717,7 @@ def test_a_step_in_sql_and_an_alias_of_one_name(job):
     ("query", "expected"),
     [
         ("SELECT 1 AS x FROM orders o, customers c WHERE o.customer_id = c.customer_id", []),
-        ("SELECT 1 AS x FROM orders o, customers c WHERE o.order_id = 1", ["undeclared-join"]),
+        ("SELECT 1 AS x FROM orders o, customers c WHERE o.amount = 1", ["undeclared-join"]),
         ("SELECT 1 AS x FROM (SELECT customer_id AS k FROM orders) o JOIN customers c "
          "ON o.k = c.customer_id", []),
         ("SELECT 1 AS x FROM orders o JOIN (SELECT p.order_id AS k FROM parcels p JOIN orders q "

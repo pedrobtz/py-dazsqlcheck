@@ -94,6 +94,10 @@ meant = {"parcels.order_id = orders.order_id": "parcels has no key yet"}
 dsc.check(parcel_report, contract, allow={"undeclared-join": meant}).assert_ok()
 ```
 
+Some joins need no relationship, because they cannot repeat a row: of a table with a group,
+the first row of each or the distinct values of the same table, and with a single row such as
+a total. The keys in the contract are followed through each step to prove it.
+
 If `jobs` imports a library that CI does not have, pass `"jobs:build_revenue"` as text, and
 name the library's functions that open tables in `pyproject.toml`:
 

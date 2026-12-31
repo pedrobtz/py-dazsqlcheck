@@ -73,6 +73,8 @@ FAULTS = [
     ("customers:segment_at_order", '"h.segment"', '"h.segmnt"', TYPO),
     ("customers:refresh_customer_summary", 'customers.join(activity, "customer_id", "left")',
      'customers.join(activity, customers.customer_id == activity.orders, "left")', JOIN),
+    ("customers:first_and_last_order", 'Window.partitionBy("customer_id").orderBy(F.col',
+     'Window.partitionBy("channel").orderBy(F.col', JOIN),
     ("customers:refresh_customer_summary", '"t.customer_id = s.customer_id"',
      '"t.customer_id = s.orders"', JOIN),
     ("customers:refresh_customer_summary", "t.status <> s.status", "t.state <> s.status", TYPO),

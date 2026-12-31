@@ -31,13 +31,7 @@ JOBS = {
             }
         }
     },
-    "customers:first_and_last_order": {
-        "allow": {
-            "undeclared-join": {
-                "orders.customer_id = orders.customer_id": "each side is ranked down to one order per customer"
-            }
-        }
-    },
+    "customers:first_and_last_order": {},
     "customers:refresh_customer_summary": {},
     "customers:duplicate_accounts": {
         "allow": {

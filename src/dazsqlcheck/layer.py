@@ -23,6 +23,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Tokenizer
 
+from dazsqlcheck import keys
 from dazsqlcheck.model import Relationship, Table, find_location, find_table
 from dazsqlcheck.plan import (
     SUBTOTALS,
@@ -138,8 +139,13 @@ class Recorder:
         self._at: Place | None = None
         for number, table in enumerate(tables):
             self.stored[table.name] = name = f"dazsqlcheck_{number}"
+            declared_keys = [
+                keys.Key(frozenset(c.lower() for c in key.columns), key.strict)
+                for key in table.keys
+            ]
             self.plans.sources[name] = Relation(
-                Output(c.name.lower(), Origin(table.name, c.name), c.type) for c in table.columns
+                (Output(c.name.lower(), Origin(table.name, c.name), c.type) for c in table.columns),
+                keys.scan(declared_keys, [c.name.lower() for c in table.columns if not c.nullable]),
             )
 
     @contextmanager
@@ -237,9 +243,12 @@ class Recorder:
         if found:
             self.proven.append(f"join {file}:{line}  {found}, declared")
             return
-        if join.per_group:
-            each = " and ".join(map(str, join.per_group))
-            self.proven.append(f"join {file}:{line}  both sides have one row per {each}")
+        if join.one_per:
+            each = " and ".join(dict.fromkeys(map(str, join.one_per)))
+            self.proven.append(f"join {file}:{line}  one side has one row per {each}")
+            return
+        if join.single and not join.equalities:
+            self.proven.append(f"join {file}:{line}  one side has at most one row")
             return
         self.add("undeclared-join", ERROR, *self._why(join))
 
@@ -334,6 +343,7 @@ def install(recorder: Recorder) -> Session:
     _fix_branches()
     _fix_type_names()
     _fix_star()
+    _fix_shared_columns()
     _fix_numbers()
     _dataframe(recorder)
     _grouped(recorder)
@@ -466,6 +476,19 @@ def _fix_star() -> None:
         return found
 
     DataFrame._expand_star = expand
+
+
+def _fix_shared_columns() -> None:
+    """Let one Column object be used twice after a join: SQLFrame marks it, then loses it."""
+    original = DataFrame._resolve_ambiguous_columns
+
+    def resolve(self: Any, columns: Any) -> None:
+        each = {id(c): c for c in (columns if isinstance(columns, list) else [columns])}
+        for column in each.values():
+            column.expression = column.expression.copy()
+        original(self, list(each.values()))
+
+    DataFrame._resolve_ambiguous_columns = resolve
 
 
 def _aliased(frame: Any) -> dict[str, list[str]]:
@@ -835,6 +858,11 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
         group._dazsqlcheck_subtotals = True
         return group
 
+    def sample(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # With replacement, a row may come more than once.
+        repeats = kwargs.get("withReplacement") or args[:1] == (True,)
+        return self.union(self) if repeats else self.copy()
+
     return {
         "withColumnsRenamed": renamed,
         "withColumnRenamed": lambda self, old, new: renamed(self, {old: new}),
@@ -848,7 +876,7 @@ def _added_methods(recorder: Recorder) -> dict[str, Any]:
         "rollup": rollup,
         "cube": rollup,
         "subtract": lambda self, other: except_all(self, other).distinct(),
-        "sample": lambda self, *args, **kwargs: self.copy(),
+        "sample": sample,
         "randomSplit": lambda self, weights, seed=None: [self.copy() for _ in weights],
         "repartition": _partitioned(recorder),
         "repartitionByRange": _partitioned(recorder),
