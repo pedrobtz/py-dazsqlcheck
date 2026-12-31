@@ -265,6 +265,7 @@ for seed in range(int(sys.argv[1]), int(sys.argv[2])):
         rows = None
     print(json.dumps({
         "seed": seed, "steps": job.steps, "sql": sqlite(query), "views": views,
+        "spark": query.sql("spark"),  # for compare_spark.py
         "keys": [[plain(k.columns), k.strict] for k in facts.keys if plain(k.columns) == sorted(k.columns, key=str)],
         "required": plain(facts.required), "constant": plain(facts.constant),
         "equal": [plain(group) for group in facts.equal],

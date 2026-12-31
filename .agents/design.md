@@ -1423,6 +1423,13 @@ The portfolio's standard asks for oracles, not coverage. Six:
    match `unknown-column` and `ambiguous-column`. A key that
    Catalyst's `distinctKeys` derives and this does not is reviewed: a
    missing rule, or a difference in translation.
+   Built on 2026-12-31 as `tests/compare_spark.py`, simpler in two ways. The
+   traced SQL runs on Spark too, not DuckDB, because a second engine would add
+   its own differences. `distinctKeys` is not read: Spark is told of no key, so
+   it derives few, and a key that is missed costs a false alarm, not a false
+   pass. Its first run found two mistakes. A new name was accepted in the
+   `WHERE` of its own `SELECT`, and counts in a pivot were said to be never
+   NULL. `MERGE` and writes are not compared, as Delta would be a download.
 5. **Standards.** Every contract in the tests validates against the
    ODCS JSON schema. `init` is tested on logs written by delta-rs and
    on hand-written Spark-style logs.

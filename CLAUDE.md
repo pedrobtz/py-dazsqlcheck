@@ -23,12 +23,19 @@ uv run ruff format .     # format
 uv build --clear         # sdist and wheel into dist/
 ```
 
+With Java 17 or later, compare with real Spark (3 minutes; name a part to run only that):
+
+```sh
+uv run --frozen --isolated --no-dev --python 3.12 --with pyspark==4.3.0 --with delta-spark \
+  --with pytest python tests/compare_spark.py [types|mistakes|jobs|retail]
+```
+
 ## CI
 
 `ci.yml` (quick) and `full.yml` call `tests.yml@v1` of
 [`py-actions`](https://github.com/pedrobtz/py-actions). Pull requests run quick;
-the label `full-ci` adds full. A change to how tests run on every project
-belongs in `py-actions`, not here.
+the label `full-ci` adds full, with the comparison with Spark. A change to how
+tests run on every project belongs in `py-actions`, not here.
 
 ## Code
 
@@ -52,6 +59,7 @@ belongs in `py-actions`, not here.
   `tests/spark_says.py`; run it by hand when a case is added. `outputs.py`: compares a result or a
   write with a table of the contract.
 - `pytest_plugin.py`: loaded by every pytest run, so it imports nothing heavy.
+- `docs/findings.md`: every rule with examples, which `tests/test_docs.py` runs.
 - `examples/retail`: a realistic project. `tests/test_retail.py` plants mistakes in it.
 
 ## Rules
@@ -71,4 +79,7 @@ belongs in `py-actions`, not here.
 Tests and `ruff check` / `ruff format --check` pass locally, and the pull
 request's checks are green. Merge with a merge commit, and only when told to.
 
-Nothing publishes to PyPI yet. The release workflow comes with 0.1.0.
+## Release
+
+Set the version, rename `## Unreleased` in `CHANGELOG.md` to it, and merge. `release.yml` run by
+hand uploads to TestPyPI; a pushed tag `v<version>` publishes to PyPI. Only when told to.

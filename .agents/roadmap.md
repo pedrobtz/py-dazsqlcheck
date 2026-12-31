@@ -12,7 +12,7 @@ Tests run through
 | Profile | Runs | When |
 | --- | --- | --- |
 | Quick, `ci.yml` | ruff; pytest on Ubuntu, oldest and newest Python | Every pull request |
-| Full, `full.yml` | Every Python on Linux and Windows, both ends on macOS, lowest and newest dependencies, the built wheel | Push to `main`, weekly, by hand, label `full-ci` |
+| Full, `full.yml` | Every Python on Linux and Windows, both ends on macOS, lowest and newest dependencies, the built wheel, a comparison with real Spark | Push to `main`, weekly, by hand, label `full-ci` |
 
 The newest-dependencies job runs weekly because SQLFrame releases often and
 the checks depend on the shape of its plans (§11).
@@ -32,7 +32,7 @@ One pull request each.
 | 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Done |
 | 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Done |
 | 7 | Command line over folders, settings, comments, baseline, JSON, `explain` | §9 | Done |
-| 8 | Real Spark in CI, documentation, 0.1.0 on PyPI | §12.2 | Next |
+| 8 | Real Spark in CI, documentation, 0.1.0 on PyPI | §12.2 | Done, but for publishing |
 
 ## Exit criteria
 
@@ -90,4 +90,11 @@ One pull request each.
   In `examples/retail` the command line runs all 20 functions, and its only errors
   are joins that the tests there allow.
 
-Stage 8 gets its own when it starts.
+- **Stage 8.** A CI job with Java compares with Spark 4.3, and fails if either says
+  something else: the type of each listed expression; which names are refused; the keys,
+  NOT NULL and constants claimed of random jobs, on the rows that Spark gives; the rows of
+  the traced SQL; and columns, types and keys of the jobs of `examples/retail`. Each part
+  has been seen to fail on a planted mistake. Every finding is documented with an example
+  that the tests run. The built wheel checks a function without PySpark installed. A tag
+  publishes only if it is the package's version. Publishing itself is the maintainer's
+  decision, after a trusted publisher is set up on PyPI.
