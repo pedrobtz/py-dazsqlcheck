@@ -31,7 +31,8 @@ One pull request each.
 | 4 | Many-to-many joins, fan-out, row loss, output keys | §7.3, §8 | Done |
 | 5 | Function signatures: `returns`, chains, Spark's result types | §5.2 | Done |
 | 6 | Keeping the contract true: `init --diff`, `--reader`, `--test-keys`, `verify` | §10 | Done |
-| 7 | Command line over folders, suppression, baseline, documentation, 0.1.0 | §9 | Next |
+| 7 | Command line over folders, settings, comments, baseline, JSON, `explain` | §9 | Done |
+| 8 | Real Spark in CI, documentation, 0.1.0 on PyPI | §12.2 | Next |
 
 ## Exit criteria
 
@@ -82,4 +83,11 @@ One pull request each.
   holds, and the report says if the contract has changed since. `--reader` copies
   the columns of what a library returns, tried once in a real Spark session.
 
-Stage 7 gets its own when it starts.
+- **Stage 7.** `list` finds the functions of a folder without running code. `check`
+  runs nothing without consent, and fails if it finds nothing to check. A finding
+  can be allowed by a comment with a reason, only where `allow` could, and an unused
+  one is told. With a baseline only new findings fail, also after lines move.
+  In `examples/retail` the command line runs all 20 functions, and its only errors
+  are joins that the tests there allow.
+
+Stage 8 gets its own when it starts.

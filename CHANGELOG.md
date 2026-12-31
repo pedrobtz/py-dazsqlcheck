@@ -23,6 +23,12 @@
 - A parameter can take the result of another function: `check(by_country, totals=per_customer)`.
   If that function declares its result, the declaration counts, and not what it does today.
 - `dazsqlcheck infer` and `infer()` print what a function returns as an entry for the contract.
+- `dazsqlcheck check` checks every function of files and folders, several at a time, with settings
+  under `[tool.dazsqlcheck]`. `list` shows them and their tables without running code, and
+  `explain` what one row stands for after each step. There is JSON output and a baseline of
+  known findings.
+- A comment, `# dazsqlcheck: allow[rule] reason`, allows a finding on its line or the next.
+- An unknown setting under `[tool.dazsqlcheck]` is an error.
 - `dazsqlcheck verify` tests the keys, relationships and required columns of a contract on the
   stored rows, and records the date if all hold. Reports say when that was, and whether the
   contract has changed since.

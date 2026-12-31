@@ -1,3 +1,8 @@
+[tool.dazsqlcheck]
+contract = "contracts/retail.odcs.yaml"
+paths = ["retail"]
+run = true
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

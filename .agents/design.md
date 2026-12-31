@@ -427,7 +427,8 @@ it on the same file.
 
 A function is a **candidate** when it is listed in the project's
 configuration, passed to `check()`, or has a parameter annotated with PySpark's
-`DataFrame`. Candidates are found by parsing source, without importing
+`DataFrame`. Since Stage 7 (2026-12-31) also when it returns one or takes a
+`SparkSession`, because jobs that open their own tables have no such parameter. Candidates are found by parsing source, without importing
 it. Imports are resolved, so a pandas or Polars `DataFrame` does not
 count and `pyspark.sql.connect.dataframe.DataFrame` does.
 
@@ -842,9 +843,9 @@ Tracing imports the user's module and calls the function. Module-level
 code runs. Inside the function Spark reads and writes are stand-ins,
 but anything else, an HTTP call or a file write, really happens.
 
-- Without consent `check` only parses: it lists candidates and
-  bindings, validates the contract, and from a later stage checks
-  literal `spark.sql("...")` strings.
+- `list` only parses: it shows candidates and bindings. Without consent
+  `check` stops with status 2 and says so (2026-12-31), because a run that
+  checked nothing would look like a pass.
 - Consent is `--run`, or `run = true` under `[tool.dazsqlcheck]` in
   the project's `pyproject.toml`, where it is committed and reviewed.
 - Under pytest, tracing is always on: pytest already imports and runs
@@ -1102,7 +1103,8 @@ Warnings:
 
 Notes: `bound-by-name`, `orphans-possible`, `write`, `action`.
 
-Exit status is 1 with any error, 2 for a bad contract or usage, else 0.
+Exit status is 1 with any error, 2 for a bad contract or usage, or if no
+function was found, else 0.
 `--strict` turns warnings into errors. Output is text or `--format
 json`.
 
@@ -1116,7 +1118,7 @@ dazsqlcheck init --diff -o contracts/sales.odcs.yaml   # compare with the store
 dazsqlcheck verify -c contracts/sales.odcs.yaml        # test declared keys on the data
 dazsqlcheck list src/             # candidates and bindings, parse only
 dazsqlcheck check src/ --run      # trace and check
-dazsqlcheck explain src/jobs.py::build_revenue   # grain after each step
+dazsqlcheck explain src/jobs.py::build_revenue --run   # grain after each step
 ```
 
 `init` takes one or more full `abfss://` table paths. A table is named
@@ -1127,16 +1129,29 @@ or refreshes those tables and leaves the rest alone.
 
 ```toml
 [tool.dazsqlcheck]
-contracts = ["contracts/*.odcs.yaml"]
+contract = "contracts/sales.odcs.yaml"
+baseline = "contracts/known.json"
 paths = ["src"]
 run = true
-bind_by_name = true
 
 [tool.dazsqlcheck.functions."jobs:build_revenue"]
 tables = { items = "order_items" }
 args = { min_date = "2026-01-01" }
 allow = { row-loss = "orders without a customer are excluded on purpose" }
 ```
+
+Built in Stage 7 (2026-12-31), with these decisions:
+
+- One contract file, not several (Q8), and binding by name cannot be turned off
+  (Q4). Nobody has needed either yet, and both can be added.
+- A function's options are those of `check()`. They count on the command line
+  only: a test says everything itself. An unknown setting is an error.
+- The command line takes files, folders, `FILE::FUNCTION` and
+  `MODULE:FUNCTION`. A file's module starts above its outermost package; `src` is
+  never part of it. Each function is imported with its own folder first.
+- Functions are checked several at a time. The 20 of `examples/retail` take 3
+  seconds on a laptop.
+- `explain` prints each call on a DataFrame with up to two keys of its result.
 
 ### 9.2 Python
 
@@ -1146,8 +1161,8 @@ import dazsqlcheck as dsc
 contract = dsc.load_contract("contracts/sales.odcs.yaml")
 report = dsc.check(build_revenue, contract, items="order_items")
 report.ok            # False
-report.findings      # rule, verdict, severity, file, line, message
-report.grain         # derived keys of the result
+report.findings      # rule, severity, file, line, message, reason
+report.proven        # what was shown to hold
 ```
 
 Calling `check()` is consent. It still traces in a subprocess, which
@@ -1231,6 +1246,13 @@ match, so losing one of them is reported again (2026-12-30, after §14 showed
 that a rule-wide reason hid four mistakes). An allowance that matches nothing
 is reported, so none outlives its cause. `--baseline` records today's findings for a
 codebase adopting the tool, and later runs fail only on new ones.
+
+Built in Stage 7 (2026-12-31). A comment stands on the line of the finding, or alone
+above it, and holds in tests as well. It can allow only what `allow` can. The
+command line reports a comment that allowed nothing in a function that was checked;
+a test does not, because one call may not reach the line. A baseline holds the
+function, the rule, what the finding is about and how often, and no line numbers, so
+that it survives edits. `--update-baseline` writes it, and leaves out what is gone.
 
 ### 9.5 Later: the contract inside PySpark code
 
@@ -1706,8 +1728,9 @@ As adopted. [roadmap.md](roadmap.md) owns the order of work from here on.
 6. **Keeping the contract true.** `init --diff`, `--reader`,
    `--test-keys` and `verify`.
 7. **Adoption.** The command line over whole folders, suppression,
-   `--baseline`, JSON, `explain`, the real-Spark job, documentation,
-   0.1.0.
+   `--baseline`, JSON, `explain`.
+8. **0.1.0.** The real-Spark job, documentation, the release. Split from
+   Stage 7 on 2026-12-31: publishing is a decision of its own.
 
 Witnesses and generated test tables (§9.3) follow 0.1.0, unless the
 trial shows they are needed sooner.

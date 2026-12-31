@@ -39,6 +39,8 @@ belongs in `py-actions`, not here.
   names.
 - `check.py`: `check()`, which starts a process for each function. `worker.py`:
   that process: binds parameters, calls the function. `report.py`: the result.
+- `folders.py`: the command line's `list` and `check` over a project. `discover.py`: functions and
+  comments, from source alone. `project.py`: the settings. `baseline.py`: known findings.
 - `layer.py`: `pyspark` without Spark, by changing SQLFrame in place. Only the
   worker may import it, or `readers.py`, the entry points.
 - `plan.py`: reads the queries: unknown columns, what each join compares, what is known of
